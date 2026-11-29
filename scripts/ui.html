@@ -1083,6 +1083,7 @@ const EXT_LANG = {
   kt: 'kotlin', go: 'go', rs: 'rust', rb: 'ruby', php: 'php', swift: 'swift', m: 'objectivec', mm: 'objectivec',
   cs: 'csharp', r: 'r', lua: 'lua', pl: 'perl', sql: 'sql', html: 'xml', htm: 'xml', xml: 'xml', vue: 'xml', svg: 'xml',
   css: 'css', scss: 'scss', less: 'less', diff: 'diff', patch: 'diff', graphql: 'graphql',
+  tex: 'latex', sty: 'latex', cls: 'latex', bib: 'bibtex',
 };
 
 // ---------------------------------------------------------------- server API
@@ -1238,7 +1239,7 @@ function isTexFile(f) {
   return !!(f && /\.tex$/i.test(f.path));
 }
 function texProseOn(path) {
-  return path in S.texProse ? S.texProse[path] : true;
+  return !!S.texProse[path];
 }
 function needsAuthor(t) {
   if (t.resolved || !(t.kind === 'change' || t.askAuthor)) return false;
@@ -1445,7 +1446,7 @@ function fileHeadHTML(f) {
     ${isEditedFile(f.path) ? `<span class="chip tiny c-edit">✏️ ${esc(T('file.edited'))}</span>` : ''}
     <span class="cnt"><span class="add">+${f.additions}</span> <span class="del">−${f.deletions}</span></span>
     <span class="spacer"></span>
-    ${isTexFile(f) ? `<button class="btn sm ghost ${prose ? 'tex-on' : ''}" data-act="toggle-tex-prose" ${tip('tex.proseTip')}>${prose ? '📖' : '&lt;/&gt;'}${lbl(prose ? 'tex.prose' : 'tex.source')}</button>` : ''}
+    ${isTexFile(f) ? `<button class="btn sm ghost ${prose ? 'tex-on' : ''}" data-act="toggle-tex-prose" ${tip('tex.proseTip')}>📖${lbl('tex.prose')}</button>` : ''}
     ${f.rows.length && S.ai.available ? `<button class="btn sm ghost" data-act="annotate-file" ${tip('file.annotateTip')}>📖${lbl('file.annotate')}</button>` : ''}
     <button class="btn sm ghost" data-act="ask-file" ${tip('file.askTip')}>❓${lbl('file.ask')}</button>
     ${S.repo.patch ? '' : `<button class="btn sm ghost" data-act="view-file" ${tip('file.viewTip')}>🗎${lbl('file.view')}</button>`}
@@ -1460,9 +1461,9 @@ function refreshFileHead(f, sec = fileSec(f.path)) {
   sec.classList.toggle('v-ok', v === 'ok');
   sec.classList.toggle('v-bad', v === 'rewrite');
 }
-function codeCell(r, f) {
+function codeCell(r, f, texCtx) {
   const cr = r.s.endsWith('\r') ? '<span class="cr" title="CRLF">␍</span>' : '';
-  const body = (f && isTexFile(f) && texProseOn(f.path)) ? renderLatexProse(stripCR(r.s)) : esc(stripCR(r.s));
+  const body = (f && isTexFile(f) && texProseOn(f.path)) ? renderLatexProse(stripCR(r.s), texCtx) : esc(stripCR(r.s));
   return `<span class="mk">${r.t === ' ' ? '' : r.t}</span><span class="src">${body}</span>${cr}${r.noeol ? `<span class="noeol" title="${esc(T('row.noeol'))}">⏎̸</span>` : ''}`;
 }
 function rowsHTML(f) {
@@ -1470,13 +1471,16 @@ function rowsHTML(f) {
   if (f.skipped) return `<tr class="info"><td colspan="3">${esc(fileSkipText(f.skipped))}</td></tr>`;
   if (!f.rows.length) return `<tr class="info"><td colspan="3">${esc(f.meta.length ? f.meta.join(' · ') : T('row.noText'))}</td></tr>`;
   const fileEditable = canEditFile(f);
+  const useProse = isTexFile(f) && texProseOn(f.path);
   let html = '';
   f.hunks.forEach((h, hi) => {
     html += `<tr class="hunk"><td class="ln" colspan="2">⋯</td><td class="code"><span class="hh">${esc(h.header)}</span>${S.ai.available ? `<button class="hbtn" data-act="annotate-hunk" data-h="${hi}">${esc(T('row.hunkAnnotate'))}</button>` : ''}</td></tr>`;
+    const ctx = {mathDepth: 0, tabDepth: 0};
     for (let i = f.hunkStart[hi]; i < f.hunkStart[hi] + h.rows.length; i++) {
       const r = f.rows[i];
       const edCls = fileEditable && r.n != null ? ' editable' : '';
-      html += `<tr class="r ${r.t === '+' ? 'add' : r.t === '-' ? 'del' : 'ctx'}${edCls}" data-i="${i}"><td class="ln" data-i="${i}">${r.o == null ? '' : r.o}</td><td class="ln" data-i="${i}">${r.n == null ? '' : r.n}</td><td class="code">${codeCell(r, f)}</td></tr>`;
+      const rowCtx = useProse ? texRowCtx(stripCR(r.s), ctx, r.t !== '-') : null;
+      html += `<tr class="r ${r.t === '+' ? 'add' : r.t === '-' ? 'del' : 'ctx'}${edCls}" data-i="${i}"><td class="ln" data-i="${i}">${r.o == null ? '' : r.o}</td><td class="ln" data-i="${i}">${r.n == null ? '' : r.n}</td><td class="code">${codeCell(r, f, rowCtx)}</td></tr>`;
     }
   });
   return html;
@@ -1794,6 +1798,7 @@ function renderTexInline(s) {
           const d = s[j], end = s.indexOf(d, j + 1);
           if (end > j) { out += `<code class="tex-code">${esc(s.slice(j + 1, end))}</code>`; i = end + 1; continue; }
         }
+        if (s.slice(j, j + 2) === '{}') j += 2;
         out += `<span class="tex-cmd">${esc(m[0])}</span>`;
         i = j; continue;
       }
@@ -1808,7 +1813,33 @@ function renderTexInline(s) {
   }
   return out;
 }
-function renderLatexProse(raw) {
+const TEX_MATH_ENV_RE = /^(?:equation|align|gather|multline|eqnarray|flalign|alignat|split|cases)\*?$/;
+const TEX_TAB_ENV_RE = /^(?:tabular|tabular\*|tabularx|tabulary|longtable|array)$/;
+function texRowCtx(raw, ctx, update) {
+  const [body] = splitTexComment(raw);
+  const trimmed = body.trim();
+  const cur = {inMath: ctx.mathDepth > 0, inTab: ctx.tabDepth > 0};
+  const b = /^\\begin\{([^}]+)\}/.exec(trimmed);
+  const e = /^\\end\{([^}]+)\}/.exec(trimmed);
+  if (b) {
+    if (update) {
+      if (TEX_MATH_ENV_RE.test(b[1])) ctx.mathDepth++;
+      if (TEX_TAB_ENV_RE.test(b[1])) ctx.tabDepth++;
+    }
+    return {inMath: false, inTab: false};
+  }
+  if (e) {
+    if (update) {
+      if (TEX_MATH_ENV_RE.test(e[1])) ctx.mathDepth = Math.max(0, ctx.mathDepth - 1);
+      if (TEX_TAB_ENV_RE.test(e[1])) ctx.tabDepth = Math.max(0, ctx.tabDepth - 1);
+    }
+    return {inMath: false, inTab: false};
+  }
+  if (trimmed === '\\[') { if (update) ctx.mathDepth++; return {inMath: false, inTab: false}; }
+  if (trimmed === '\\]') { if (update) ctx.mathDepth = Math.max(0, ctx.mathDepth - 1); return {inMath: false, inTab: false}; }
+  return cur;
+}
+function renderLatexProse(raw, ctx) {
   if (!raw.trim()) return ' ';
   const [body, comment] = splitTexComment(raw);
   const trimmed = body.trim();
@@ -1819,6 +1850,15 @@ function renderLatexProse(raw) {
     const rest = envM[3].trim();
     const sym = envM[1] === 'begin' ? '▸' : '◂ /';
     return `<span class="tex-env">${sym}${esc(envM[2])}</span>` + (rest ? ' ' + renderTexInline(rest) : '') + comHtml;
+  }
+  if (ctx && ctx.inMath) {
+    const lblM = /^\\label\{([^}]+)\}$/.exec(trimmed);
+    if (lblM) return `<span class="tex-tag tex-lbl">#${esc(lblM[1])}</span>` + comHtml;
+    const expr = trimmed.replace(/\\(?:nonumber|notag)\b/g, '').replace(/\\\\\s*$/, '').replace(/(^|[^\\])&/g, '$1 ').trim();
+    return (expr ? prettyMath(expr) : `<span class="tex-cmd">${esc(trimmed)}</span>`) + comHtml;
+  }
+  if (ctx && ctx.inTab) {
+    return `<span class="mono small">${esc(trimmed)}</span>` + comHtml;
   }
   if (TEX_PREAMBLE_RE.test(trimmed)) {
     return `<span class="tex-cmd">${esc(trimmed)}</span>` + comHtml;
