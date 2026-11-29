@@ -279,6 +279,15 @@ body.pdf-open #pdf-pane { display: flex; }
 .pdf-status.is-warn { color: var(--warn); }
 .pdf-body { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; background: var(--bg-3); }
 #pdf-frame { flex: 1; width: 100%; height: 100%; border: 0; background: #525659; }
+.pdf-hint { padding: 3px 10px; font-size: 11.5px; color: var(--fg-2); background: var(--bg-2); border-bottom: 1px solid var(--border-2); display: flex; align-items: center; gap: 6px; }
+#pdf-pages { flex: 1; min-height: 0; overflow: auto; padding: 12px 10px 28px; display: flex; flex-direction: column; align-items: center; gap: 12px; background: #525659; }
+.pdf-page { position: relative; background: #ffffff; box-shadow: 0 2px 10px rgba(0, 0, 0, .35); flex: none; cursor: pointer; }
+.pdf-page.can-sync { cursor: crosshair; }
+.pdf-page canvas { display: block; width: 100%; height: 100%; }
+.pdf-pnum { position: absolute; right: 8px; bottom: 6px; padding: 1px 6px; border-radius: 999px; background: rgba(0, 0, 0, .55); color: #fff; font: 11px var(--mono); pointer-events: none; opacity: .75; }
+.pdf-pin { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%; border: 2px solid var(--accent); background: rgba(9, 105, 218, .22); pointer-events: none; animation: pdfpin .85s ease-out forwards; }
+@keyframes pdfpin { 0% { transform: scale(.4); opacity: 1; } 70% { transform: scale(1.6); opacity: .7; } 100% { transform: scale(2.1); opacity: 0; } }
+.pdf-zoom { display: inline-flex; align-items: center; gap: 2px; font: 11.5px var(--mono); color: var(--fg-2); }
 .pdf-empty { padding: 28px 20px; color: var(--fg-2); font-size: 13px; overflow: auto; }
 .pdf-err { margin-top: 10px; padding: 10px 12px; border-radius: 6px; background: var(--bad-soft); border: 1px solid var(--bad); color: var(--fg); font: 12px/1.5 var(--mono); white-space: pre-wrap; max-height: 45vh; overflow: auto; }
 .pdf-notice { padding: 5px 10px; font-size: 12px; display: flex; align-items: center; gap: 8px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
@@ -463,6 +472,7 @@ table.vf td.ln { cursor: default; }
 <div id="toasts"></div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" async crossorigin="anonymous" referrerpolicy="no-referrer" onload="window.dispatchEvent(new Event('hljs-ready'))"></script>
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" async crossorigin="anonymous" referrerpolicy="no-referrer" onload="window.dispatchEvent(new Event('katex-ready'))"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" async crossorigin="anonymous" referrerpolicy="no-referrer" onload="window.dispatchEvent(new Event('pdfjs-ready'))"></script>
 <script>
 'use strict';
 const TOKEN = document.querySelector('meta[name="dr-token"]').content;
@@ -583,6 +593,13 @@ const I18N = {
     'pdf.noMain': '仓库中没有找到包含 \\documentclass 的主 .tex 文件。',
     'pdf.showingPrev': '本次编译失败，下面仍是上次成功的 PDF：',
     'pdf.mainTip': '选择主 .tex 文件',
+    'pdf.syncHint': '📍 点击 PDF 里任意文字，左侧自动跳到对应 .tex 行',
+    'pdf.syncJump': (f, l, extra) => `📍 ${f}:L${l}${extra ? '（' + extra + '）' : ''}`,
+    'pdf.syncOutside': '未改动文件',
+    'pdf.syncUnchanged': '未改动段落',
+    'pdf.zoomIn': '放大 PDF',
+    'pdf.zoomOut': '缩小 PDF',
+    'pdf.zoomReset': '适应宽度',
     'row.noeol': '文件末尾没有换行',
     'row.binary': '二进制文件，不显示内容',
     'row.noText': '没有文本改动（空文件，或者只改了权限/重命名）',
@@ -859,6 +876,13 @@ const I18N = {
     'pdf.noMain': 'No main .tex file containing \\documentclass was found in this repository.',
     'pdf.showingPrev': 'Latest compile failed; still showing previous PDF:',
     'pdf.mainTip': 'Select main .tex file',
+    'pdf.syncHint': '📍 Click any text in the PDF to jump to its .tex source line',
+    'pdf.syncJump': (f, l, extra) => `📍 ${f}:L${l}${extra ? ' (' + extra + ')' : ''}`,
+    'pdf.syncOutside': 'unchanged file',
+    'pdf.syncUnchanged': 'unchanged section',
+    'pdf.zoomIn': 'Zoom in',
+    'pdf.zoomOut': 'Zoom out',
+    'pdf.zoomReset': 'Fit width',
     'row.noeol': 'No newline at end of file',
     'row.binary': 'Binary file, not shown',
     'row.noText': 'No text changes (empty file, or only the mode / name changed)',
@@ -1071,6 +1095,7 @@ const S = {
   repo: {}, ai: {available: false}, latex: null, listen: {}, stats: {}, files: [], byPath: {}, notes: {summary: '', files: {}}, skipped: [],
   threads: {}, annos: {}, verdicts: {}, threadEls: {}, sel: null, composer: null, actbar: null, directEdit: null,
   collapsed: {}, hideAnno: {}, texProse: {}, pdfOpen: false, pdfLoadedKey: '', pdfHeadHtml: '',
+  pdfDoc: null, pdfZoom: 1, pdfRenderGen: 0,
   link: 'ok', booted: false, newRoundBanner: null, draftComment: '',
   features: [], lookup: null, lookupPick: null,
 };
@@ -1921,11 +1946,113 @@ function pdfHeadMarkup(lx) {
   else if (lx.status === 'error') status = `<span class="pdf-status is-err">✗ ${esc(T('pdf.error'))}</span>`;
   else status = `<span class="pdf-status">${esc(T('pdf.idle'))}</span>`;
   const pdfUrl = lx.hasPdf ? `api/latex/pdf?mode=${encodeURIComponent(lx.mode || 'current')}&v=${lx.pdfVersion || 0}` : '';
-  return `${mainSel}${seg}${status}<span class="spacer"></span>
+  const zoomCtl = (lx.hasPdf && window.pdfjsLib)
+    ? `<span class="pdf-zoom"><button class="btn xs ghost" data-act="pdf-zoom-out" title="${esc(T('pdf.zoomOut'))}">−</button><button class="btn xs ghost" data-act="pdf-zoom-reset" title="${esc(T('pdf.zoomReset'))}">${Math.round((S.pdfZoom || 1) * 100)}%</button><button class="btn xs ghost" data-act="pdf-zoom-in" title="${esc(T('pdf.zoomIn'))}">+</button></span>`
+    : '';
+  return `${mainSel}${seg}${status}<span class="spacer"></span>${zoomCtl}
     ${lx.available && lx.main ? `<button class="btn xs ghost" data-act="pdf-recompile" title="${esc(T('pdf.recompile'))}" ${lx.status === 'compiling' ? 'disabled' : ''}>↻</button>` : ''}
     ${lx.hasLog ? `<button class="btn xs ghost" data-act="pdf-log" title="${esc(T('pdf.log'))}">📋</button>` : ''}
     ${pdfUrl ? `<a class="btn xs ghost" href="${esc(pdfUrl)}" target="_blank" rel="noopener" title="${esc(T('pdf.openTab'))}">↗</a>` : ''}
     <button class="btn xs ghost" data-act="pdf-close" title="${esc(T('pdf.close'))}">✕</button>`;
+}
+function ensurePdfNotice(body, lx, beforeEl) {
+  let notice = body.querySelector('.pdf-notice');
+  const noticeType = lx.status === 'error' ? 'err' : (lx.warning ? 'warn' : '');
+  const noticeMsg = lx.status === 'error' ? (T('pdf.showingPrev') + ' ' + trunc(lx.error, 140)) : (lx.warning ? trunc(lx.warning, 140) : '');
+  if (noticeType) {
+    if (!notice) { notice = document.createElement('div'); body.insertBefore(notice, beforeEl || body.firstChild); }
+    notice.className = 'pdf-notice ' + noticeType;
+    notice.innerHTML = `<span>${esc(noticeMsg)}</span><span class="spacer"></span>${lx.hasLog ? `<button class="btn xs" data-act="pdf-log">${esc(T('pdf.log'))}</button>` : ''}`;
+  } else if (notice) {
+    notice.remove();
+  }
+}
+function pdfJsReady() {
+  if (!window.pdfjsLib) return false;
+  if (!window.pdfjsLib.GlobalWorkerOptions.workerSrc) {
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  }
+  return true;
+}
+async function renderPdfPagesFromDoc(doc, pagesEl, canSync, preserveScroll) {
+  const gen = ++S.pdfRenderGen;
+  const savedTop = preserveScroll ? pagesEl.scrollTop : 0;
+  const availW = Math.max(240, (pagesEl.clientWidth || 480) - 24);
+  const targetW = Math.round(availW * (S.pdfZoom || 1));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2.25);
+  const pages = [];
+  for (let p = 1; p <= doc.numPages; p++) {
+    if (gen !== S.pdfRenderGen) return;
+    const page = await doc.getPage(p);
+    const vp1 = page.getViewport({scale: 1});
+    const scale = targetW / vp1.width;
+    const cssH = Math.round(vp1.height * scale);
+    pages.push({p, page, vp1, scale, cssW: targetW, cssH});
+  }
+  if (gen !== S.pdfRenderGen) return;
+  pagesEl.innerHTML = '';
+  const holders = pages.map(info => {
+    const div = document.createElement('div');
+    div.className = 'pdf-page' + (canSync ? ' can-sync' : '');
+    div.dataset.page = String(info.p);
+    div.dataset.wpt = String(info.vp1.width);
+    div.dataset.hpt = String(info.vp1.height);
+    div.style.width = info.cssW + 'px';
+    div.style.height = info.cssH + 'px';
+    div.innerHTML = `<canvas></canvas><span class="pdf-pnum">${info.p} / ${doc.numPages}</span>`;
+    pagesEl.appendChild(div);
+    return {info, div};
+  });
+  if (savedTop) pagesEl.scrollTop = savedTop;
+  // Render pages closest to current scroll viewport first for snappy reloads
+  const viewMid = pagesEl.scrollTop + pagesEl.clientHeight / 2;
+  const ordered = holders.slice().sort((a, b) =>
+    Math.abs((a.div.offsetTop + a.info.cssH / 2) - viewMid) - Math.abs((b.div.offsetTop + b.info.cssH / 2) - viewMid));
+  for (const {info, div} of ordered) {
+    if (gen !== S.pdfRenderGen) return;
+    const canvas = div.querySelector('canvas');
+    const vp = info.page.getViewport({scale: info.scale * dpr});
+    canvas.width = Math.round(vp.width);
+    canvas.height = Math.round(vp.height);
+    const ctx = canvas.getContext('2d');
+    try { await info.page.render({canvasContext: ctx, viewport: vp}).promise; } catch (e) { /* cancelled */ }
+  }
+}
+async function loadPdfJs(url, lx, body) {
+  const gen = ++S.pdfRenderGen;
+  let pagesEl = body.querySelector('#pdf-pages');
+  const prevScroll = pagesEl ? pagesEl.scrollTop : 0;
+  if (!pagesEl) {
+    body.innerHTML = `${lx.canSynctex ? `<div class="pdf-hint">${esc(T('pdf.syncHint'))}</div>` : ''}<div id="pdf-pages"><div class="pdf-empty"><span class="spin"></span></div></div>`;
+    pagesEl = body.querySelector('#pdf-pages');
+  }
+  ensurePdfNotice(body, lx, body.firstChild);
+  try {
+    const r = await fetch(url, {cache: 'no-store', headers: {'X-DR-Token': TOKEN}});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const buf = await r.arrayBuffer();
+    if (gen !== S.pdfRenderGen) return;
+    const doc = await window.pdfjsLib.getDocument({data: buf}).promise;
+    if (gen !== S.pdfRenderGen) { try { doc.destroy(); } catch (e) {} return; }
+    if (S.pdfDoc && S.pdfDoc !== doc) { try { S.pdfDoc.destroy(); } catch (e) {} }
+    S.pdfDoc = doc;
+    pagesEl.scrollTop = prevScroll;
+    await renderPdfPagesFromDoc(doc, pagesEl, !!lx.canSynctex, prevScroll > 0);
+  } catch (e) {
+    if (gen !== S.pdfRenderGen) return;
+    // Fallback cleanly to native browser iframe if PDF.js fails
+    body.innerHTML = `<iframe id="pdf-frame" title="LaTeX PDF Preview"></iframe>`;
+    ensurePdfNotice(body, lx, body.firstChild);
+    body.querySelector('#pdf-frame').src = url;
+  }
+}
+function rerenderPdfZoom() {
+  const pagesEl = $('#pdf-pages');
+  if (S.pdfDoc && pagesEl && S.latex) {
+    S.pdfHeadHtml = '';
+    renderPdfPane();
+    renderPdfPagesFromDoc(S.pdfDoc, pagesEl, !!S.latex.canSynctex, true).catch(() => {});
+  }
 }
 function renderPdfPane() {
   if (!S.pdfOpen || !S.latex) return;
@@ -1944,26 +2071,28 @@ function renderPdfPane() {
     return;
   }
   if (lx.hasPdf) {
-    const key = `${lx.main}|${lx.mode}|${lx.pdfVersion}`;
-    let notice = body.querySelector('.pdf-notice');
-    const noticeType = lx.status === 'error' ? 'err' : (lx.warning ? 'warn' : '');
-    const noticeMsg = lx.status === 'error' ? (T('pdf.showingPrev') + ' ' + trunc(lx.error, 140)) : (lx.warning ? trunc(lx.warning, 140) : '');
+    const useJs = pdfJsReady();
+    const key = `${lx.main}|${lx.mode}|${lx.pdfVersion}|${useJs ? 'js' : 'if'}`;
+    const url = `api/latex/pdf?mode=${encodeURIComponent(lx.mode || 'current')}&v=${lx.pdfVersion || 0}`;
+    if (useJs) {
+      if (S.pdfLoadedKey !== key) {
+        S.pdfLoadedKey = key;
+        loadPdfJs(url, lx, body);
+      } else {
+        ensurePdfNotice(body, lx, body.firstChild);
+      }
+      return;
+    }
     let frame = body.querySelector('#pdf-frame');
     if (!frame) {
       body.innerHTML = `<iframe id="pdf-frame" title="LaTeX PDF Preview"></iframe>`;
       frame = body.querySelector('#pdf-frame');
       S.pdfLoadedKey = '';
     }
-    if (noticeType) {
-      if (!notice) { notice = document.createElement('div'); body.insertBefore(notice, frame); }
-      notice.className = 'pdf-notice ' + noticeType;
-      notice.innerHTML = `<span>${esc(noticeMsg)}</span><span class="spacer"></span>${lx.hasLog ? `<button class="btn xs" data-act="pdf-log">${esc(T('pdf.log'))}</button>` : ''}`;
-    } else if (notice) {
-      notice.remove();
-    }
+    ensurePdfNotice(body, lx, frame);
     if (S.pdfLoadedKey !== key) {
       S.pdfLoadedKey = key;
-      frame.src = `api/latex/pdf?mode=${encodeURIComponent(lx.mode || 'current')}&v=${lx.pdfVersion || 0}`;
+      frame.src = url;
     }
     return;
   }
@@ -1981,6 +2110,63 @@ function renderPdfPane() {
     body.innerHTML = `<div class="pdf-empty"><button class="btn primary" data-act="pdf-recompile">↻ ${esc(T('pdf.recompile'))}</button></div>`;
   }
 }
+async function jumpFromPdf(path, line) {
+  const f = S.byPath[path];
+  if (f) {
+    let r = f.rows.find(x => x.n === line);
+    if (!r) {
+      // SyncTeX can land 1-4 lines above/below a paragraph or equation start; match closest diff row if nearby
+      let best = null, bestDist = 6;
+      for (const x of f.rows) {
+        if (x.n == null) continue;
+        const d = Math.abs(x.n - line);
+        if (d < bestDist) { bestDist = d; best = x; }
+      }
+      r = best;
+    }
+    if (r) {
+      closeModal();
+      setFold(path, false);
+      if (!f.rowEls) { buildRows(f); placeExtras(path); }
+      const el = f.rowEls[r.i];
+      if (el) {
+        el.scrollIntoView({block: 'center', behavior: 'smooth'});
+        flash(el);
+        toast(T('pdf.syncJump', path, r.n || line, ''), 'ok');
+        return;
+      }
+    }
+    await viewFile(path, 'new', line);
+    toast(T('pdf.syncJump', path, line, T('pdf.syncUnchanged')), 'ok');
+    return;
+  }
+  await viewFile(path, 'new', line);
+  toast(T('pdf.syncJump', path, line, T('pdf.syncOutside')), 'ok');
+}
+async function handlePdfPageClick(pageEl, clientX, clientY) {
+  if (!S.latex || !S.latex.canSynctex) return;
+  const rect = pageEl.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const relX = clientX - rect.left, relY = clientY - rect.top;
+  const xPt = (relX / rect.width) * (+pageEl.dataset.wpt || 612);
+  const yPt = (relY / rect.height) * (+pageEl.dataset.hpt || 792);
+  const page = +pageEl.dataset.page || 1;
+  const pin = document.createElement('span');
+  pin.className = 'pdf-pin';
+  pin.style.left = relX + 'px';
+  pin.style.top = relY + 'px';
+  pageEl.appendChild(pin);
+  setTimeout(() => pin.remove(), 900);
+  const mode = (S.latex && S.latex.mode) || 'current';
+  const res = await api('GET', `api/latex/synctex?page=${page}&x=${xPt.toFixed(2)}&y=${yPt.toFixed(2)}&mode=${encodeURIComponent(mode)}`);
+  await jumpFromPdf(res.file, res.line);
+}
+window.addEventListener('pdfjs-ready', () => {
+  if (S.pdfOpen && S.latex && S.latex.hasPdf) {
+    S.pdfHeadHtml = '';
+    renderPdfPane();
+  }
+});
 async function compileLatex(opts) {
   const res = await api('POST', 'api/latex/compile', opts || {});
   syncLatex(res, false);
@@ -2452,7 +2638,8 @@ async function viewFile(path, side, line) {
   const lines = data.text.replace(/\r\n/g, '\n').split('\n');
   if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
   const changed = new Set(f ? f.rows.filter(r => side === 'new' ? r.t === '+' : r.t === '-').map(r => side === 'new' ? r.n : r.o) : []);
-  const hl = f && lines.length <= 20000 ? hlLines(lines, f.lang) : null;
+  const lang = f ? f.lang : langOf(path);
+  const hl = lang && lines.length <= 20000 ? hlLines(lines, lang) : null;
   const cls = side === 'new' ? 'add' : 'del';
   const body = lines.map((l, k) => `<tr class="${changed.has(k + 1) ? cls : ''}" id="vf-${k + 1}"><td class="ln">${k + 1}</td><td class="code"><span class="src">${hl ? hl[k] : esc(l)}</span></td></tr>`).join('');
   const other = side === 'new' ? (f && f.status !== 'A' && S.repo.isGit ? 'old' : null) : (f && f.status !== 'D' ? 'new' : null);
@@ -2732,6 +2919,9 @@ const ACTIONS = {
   'pdf-mode': el => compileLatex({mode: el.dataset.mode}),
   'pdf-recompile': () => compileLatex({}),
   'pdf-log': () => showLatexLog(),
+  'pdf-zoom-in': () => { S.pdfZoom = Math.min(2.2, Math.round(((S.pdfZoom || 1) + 0.15) * 100) / 100); rerenderPdfZoom(); },
+  'pdf-zoom-out': () => { S.pdfZoom = Math.max(0.65, Math.round(((S.pdfZoom || 1) - 0.15) * 100) / 100); rerenderPdfZoom(); },
+  'pdf-zoom-reset': () => { S.pdfZoom = 1; rerenderPdfZoom(); },
   'toggle-tex-prose': el => toggleTexProse(fileOf(el).path),
   'goto-file': el => gotoFile(el.dataset.path),
   'fold': el => { const sec = el.closest('section.file'); setFold(sec.dataset.path, !sec.classList.contains('folded')); },
@@ -2911,6 +3101,24 @@ $('#pdf-head').addEventListener('change', e => {
     active = false;
     document.body.classList.remove('pdf-dragging');
     try { localStorage.setItem('dr-pdf-w', getComputedStyle(document.documentElement).getPropertyValue('--pdf-w').trim()); } catch (e) { /* ignore */ }
+    rerenderPdfZoom();
+  });
+})();
+(() => {
+  const body = $('#pdf-body');
+  if (!body) return;
+  let down = null;
+  body.addEventListener('mousedown', e => {
+    const pageEl = e.target.closest('.pdf-page');
+    down = (pageEl && e.button === 0) ? {x: e.clientX, y: e.clientY, pageEl} : null;
+  });
+  body.addEventListener('click', e => {
+    if (!down) return;
+    const start = down;
+    down = null;
+    const pageEl = e.target.closest('.pdf-page');
+    if (!pageEl || pageEl !== start.pageEl || Math.hypot(e.clientX - start.x, e.clientY - start.y) > 5) return;
+    handlePdfPageClick(pageEl, e.clientX, e.clientY).catch(err => toast(err.message));
   });
 })();
 document.addEventListener('keydown', e => {

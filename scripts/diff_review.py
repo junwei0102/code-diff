@@ -1502,7 +1502,7 @@ def find_tex_bin(name, extra_dirs):
 
 def find_tex_tools():
     extra = _tex_search_dirs()
-    tools = {name: find_tex_bin(name, extra) for name in ("latexmk", "pdflatex", "xelatex", "lualatex", "latexdiff")}
+    tools = {name: find_tex_bin(name, extra) for name in ("latexmk", "pdflatex", "xelatex", "lualatex", "latexdiff", "synctex")}
     bin_dirs = []
     for p in tools.values():
         if p:
@@ -1783,7 +1783,7 @@ class LatexCompiler:
         tools = self.tools
         if tools["latexmk"]:
             flag = {"xelatex": "-xelatex", "lualatex": "-lualatex"}.get(engine, "-pdf")
-            cmd = [tools["latexmk"], flag, "-interaction=nonstopmode", "-file-line-error",
+            cmd = [tools["latexmk"], flag, "-synctex=1", "-interaction=nonstopmode", "-file-line-error",
                    "-outdir=" + outdir]
             if force:
                 cmd.append("-f")
@@ -1791,7 +1791,7 @@ class LatexCompiler:
             rc, log, cancelled = self._run_cmd(gen, cmd, cwd, env)
         else:
             eng_bin = tools.get(engine) or tools.get("pdflatex") or tools.get("xelatex") or tools.get("lualatex")
-            cmd = [eng_bin, "-interaction=nonstopmode", "-file-line-error", "-output-directory=" + outdir, tex_path]
+            cmd = [eng_bin, "-synctex=1", "-interaction=nonstopmode", "-file-line-error", "-output-directory=" + outdir, tex_path]
             rc, log1, cancelled = self._run_cmd(gen, cmd, cwd, env)
             if cancelled:
                 return rc, log1, None, True
@@ -1936,6 +1936,125 @@ class LatexCompiler:
         fname = "%s%s.pdf" % (stem, "-diff" if m == "diff" else "")
         return data, fname
 
+    @staticmethod
+    def _clean_latexdiff_line(line):
+        s = re.sub(r"\\DIF(?:add|del)(?:begin|end)(?:FL)?\b", "", line)
+        # Drop deleted spans and unwrap added spans so we match the current .tex text
+        for _ in range(4):
+            s2 = re.sub(r"\\DIFdel(?:FL)?\{[^{}]*\}", "", s)
+            s2 = re.sub(r"\\DIFadd(?:FL)?\{([^{}]*)\}", r"\1", s2)
+            if s2 == s:
+                break
+            s = s2
+        return re.sub(r"\s+", " ", s).strip()
+
+    def _map_diff_line(self, diff_tex_path, line_no):
+        try:
+            lines = read_text(diff_tex_path).splitlines()
+        except OSError:
+            return None
+        if not lines or line_no < 1:
+            return None
+        idx = min(line_no, len(lines)) - 1
+        needle = self._clean_latexdiff_line(lines[idx])
+        if len(needle) < 8:
+            for delta in (-1, 1, -2, 2):
+                j = idx + delta
+                if 0 <= j < len(lines):
+                    cand = self._clean_latexdiff_line(lines[j])
+                    if len(cand) > len(needle):
+                        needle = cand
+        if len(needle) < 4:
+            return None
+        root_abs = os.path.abspath(self.app.repo.root)
+        ordered = [p for p in self.app.by_path if p.lower().endswith(".tex")]
+        seen = set(ordered)
+        for cur, dirs, files in os.walk(root_abs):
+            rel_dir = os.path.relpath(cur, root_abs)
+            depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in TEX_SKIP_DIRS and depth < 4)
+            for name in sorted(files):
+                if name.lower().endswith(".tex"):
+                    rel = os.path.relpath(os.path.join(cur, name), root_abs).replace(os.sep, "/")
+                    if rel not in seen:
+                        seen.add(rel)
+                        ordered.append(rel)
+        best = None
+        ntoks = set(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]{3,}", needle.lower()))
+        for rel in ordered:
+            full = os.path.join(root_abs, rel)
+            try:
+                flines = read_text(full).splitlines()
+            except OSError:
+                continue
+            for k, ln in enumerate(flines, 1):
+                norm = re.sub(r"\s+", " ", ln).strip()
+                if not norm:
+                    continue
+                if needle == norm or (len(needle) >= 16 and (needle in norm or norm in needle)):
+                    return (rel, k)
+                if ntoks:
+                    ltoks = set(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]{3,}", norm.lower()))
+                    if ltoks:
+                        overlap = len(ntoks & ltoks) / max(len(ntoks), len(ltoks))
+                        if overlap >= 0.55 and (best is None or overlap > best[0]):
+                            best = (overlap, rel, k)
+        return (best[1], best[2]) if best else None
+
+    def synctex_locate(self, page, x, y, mode=None):
+        """Reverse SyncTeX: map a click (page, x_pt, y_pt) on the PDF to repo-relative (file, line)."""
+        synctex_bin = self.tools.get("synctex")
+        if not synctex_bin:
+            raise ApiError(400, self.app.tr("这台机器上没找到 synctex 工具", "synctex binary not found"))
+        if page < 1 or x < 0 or y < 0:
+            raise ApiError(400, "bad synctex coordinates")
+        with self.lock:
+            m = mode if mode in ("current", "diff") else self.mode
+            pdf_path = self.pdf_paths.get((self.main, m))
+            main = self.main
+        if not pdf_path or not is_valid_pdf(pdf_path):
+            raise ApiError(404, self.app.tr("PDF 还没有编译好", "PDF has not been compiled yet"))
+        pdf_dir = os.path.dirname(pdf_path)
+        cmd = [synctex_bin, "edit", "-o", "%d:%.2f:%.2f:%s" % (page, x, y, pdf_path)]
+        try:
+            proc = subprocess.run(cmd, cwd=pdf_dir, env=tex_env(self.tools, [pdf_dir]),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=6)
+        except subprocess.TimeoutExpired:
+            raise ApiError(504, "synctex timed out")
+        out = proc.stdout.decode("utf-8", "replace")
+        inp, line_no = None, 0
+        for ln in out.splitlines():
+            if ln.startswith("Input:") and inp is None:
+                inp = ln[6:].strip()
+            elif ln.startswith("Line:") and not line_no:
+                try:
+                    line_no = int(ln[5:].strip())
+                except ValueError:
+                    pass
+        if not inp or line_no < 1:
+            raise ApiError(404, self.app.tr("这个位置没有对应的源码行（可能是空白处或图片）",
+                                            "No source line found for this PDF position"))
+        norm_inp = os.path.normpath(inp)
+        root_real = os.path.realpath(self.app.repo.root)
+        real_inp = os.path.realpath(norm_inp) if os.path.exists(norm_inp) else norm_inp
+        rel = None
+        approx = False
+        if real_inp.startswith(root_real + os.sep):
+            rel = os.path.relpath(real_inp, root_real).replace(os.sep, "/")
+        elif m == "diff" and os.path.isfile(norm_inp):
+            hit = self._map_diff_line(norm_inp, line_no)
+            if hit:
+                rel, line_no = hit
+                approx = True
+        if not rel:
+            # Handle range-mode temp tree or relative paths inside main's directory
+            cand = os.path.normpath(os.path.join(os.path.dirname(os.path.join(root_real, main)), os.path.basename(norm_inp)))
+            if os.path.isfile(cand) and os.path.realpath(cand).startswith(root_real + os.sep):
+                rel = os.path.relpath(os.path.realpath(cand), root_real).replace(os.sep, "/")
+        if not rel:
+            raise ApiError(404, self.app.tr("点击位置指向仓库外文件：%s", "Clicked location is outside this repository: %s") % os.path.basename(norm_inp))
+        return {"file": rel, "line": line_no, "inDiff": rel in self.app.by_path, "approx": approx}
+
     def describe(self, include_log=False):
         with self.lock:
             has_cur = is_valid_pdf(self.pdf_paths.get((self.main, "current"), ""))
@@ -1944,6 +2063,7 @@ class LatexCompiler:
                 "hasTex": self.has_tex,
                 "available": self.available,
                 "canDiff": self._can_diff(),
+                "canSynctex": bool(self.tools.get("synctex")),
                 "mains": list(self.mains),
                 "main": self.main,
                 "mode": self.mode,
@@ -2105,7 +2225,8 @@ class App:
     def file_content(self, path, side):
         f = self.by_path.get(path)
         round_edits = (self.store.data.get("edits") or {}).get(str(self.store.data["round"])) or {}
-        if f is None and not (side == "new" and path in round_edits):
+        tex_ok = (side == "new" and self.latex.has_tex and path.lower().endswith(TEX_TRIGGER_EXTS))
+        if f is None and not (side == "new" and path in round_edits) and not tex_ok:
             raise ApiError(404, "file not in the diff")
         repo = self.repo
         editable = False
@@ -2122,7 +2243,7 @@ class App:
                     raise ApiError(404, self.tr("这个文件被删除了", "this file was deleted"))
                 if repo.range:
                     right = repo.base_ref.split("..")[-1].lstrip(".") or "HEAD"
-                    text = git(["show", "%s:%s" % (right, f["path"])], repo.root)
+                    text = git(["show", "%s:%s" % (right, f["path"] if f else path)], repo.root)
                 else:
                     full = self._safe_worktree_path(path)
                     if os.path.getsize(full) > 4 * MAX_TEXT_BYTES:
@@ -2147,7 +2268,8 @@ class App:
             rnd_key = str(st["round"])
             round_edits = st.setdefault("edits", {}).setdefault(rnd_key, {})
             f = self.by_path.get(path)
-            if not path or (f is None and path not in round_edits):
+            tex_ok = (self.latex.has_tex and path.lower().endswith(TEX_TRIGGER_EXTS))
+            if not path or (f is None and path not in round_edits and not tex_ok):
                 raise ApiError(404, self.tr("这个文件不在当前 diff 里", "file not in the diff"))
             if f and (f["status"] == "D" or f["binary"] or "symlink" in (f.get("meta") or [])):
                 raise ApiError(400, self.tr("这个文件不能在网页里编辑", "this file cannot be edited in the UI"))
@@ -2792,6 +2914,13 @@ def query_int(query, name):
         raise ApiError(400, "%s must be an integer" % name)
 
 
+def query_float(query, name):
+    try:
+        return float((query.get(name) or ["0"])[0] or 0)
+    except ValueError:
+        raise ApiError(400, "%s must be a number" % name)
+
+
 ROUTES = {
     ("GET", "/api/ping"): lambda app, body, q: app.ping(),
     ("GET", "/api/bootstrap"): lambda app, body, q: app.bootstrap(),
@@ -2799,6 +2928,8 @@ ROUTES = {
     ("GET", "/api/file"): lambda app, body, q: app.file_content((q.get("path") or [""])[0], (q.get("side") or ["new"])[0]),
     ("GET", "/api/review"): lambda app, body, q: app.review_text(query_int(q, "round")),
     ("GET", "/api/latex/status"): lambda app, body, q: app.latex.describe(include_log=bool((q.get("log") or [""])[0])),
+    ("GET", "/api/latex/synctex"): lambda app, body, q: app.latex.synctex_locate(
+        query_int(q, "page"), query_float(q, "x"), query_float(q, "y"), (q.get("mode") or [""])[0] or None),
     ("POST", "/api/latex/compile"): lambda app, body, q: app.latex.trigger(body.get("main"), body.get("mode")),
     ("POST", "/api/ask"): lambda app, body, q: app.ask(body),
     ("POST", "/api/thread"): lambda app, body, q: app.update_thread(body),
