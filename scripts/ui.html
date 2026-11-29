@@ -135,6 +135,7 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border); border-bottom-wid
 .st-D { color: var(--del-fg); background: var(--del-bg); }
 .st-M { color: var(--warn); background: var(--warn-soft); }
 .st-R, .st-C { color: var(--accent); background: var(--accent-soft); }
+.st-N { color: var(--fg-2); background: var(--bg-3); }
 #main { padding: 16px 20px 120px; min-width: 0; }
 .only-narrow, .only-phone { display: none; }
 
@@ -557,6 +558,10 @@ const I18N = {
     'file.bigLarge': n => `改动很大，默认折叠（${n} 行）`,
     'file.foldTip': '折叠/展开',
     'file.untracked': '未跟踪',
+    'file.unchanged': '未改动',
+    'file.expandFull': ' 展开全文',
+    'file.collapseHunks': ' 仅看改动',
+    'file.expandFullTip': '在左侧直接展开 / 收起整个文件的未改动行（可直接点行编辑）',
     'file.annotate': ' 逐行讲解',
     'file.annotateTip': '让 AI 一段一段讲这个文件的改动',
     'file.ask': ' 提问',
@@ -840,6 +845,10 @@ const I18N = {
     'file.bigLarge': n => `Large change, folded by default (${n} lines)`,
     'file.foldTip': 'Fold / unfold',
     'file.untracked': 'untracked',
+    'file.unchanged': 'unchanged',
+    'file.expandFull': ' Full file',
+    'file.collapseHunks': ' Diff only',
+    'file.expandFullTip': 'Expand / collapse all unchanged lines inline in the diff pane',
     'file.annotate': ' Walk through',
     'file.annotateTip': "Have the AI explain this file's changes chunk by chunk",
     'file.ask': ' Ask',
@@ -1094,7 +1103,7 @@ const S = {
   serverId: null, diffVersion: null, version: 0, round: 1, rounds: {}, settings: {}, jobs: 0,
   repo: {}, ai: {available: false}, latex: null, listen: {}, stats: {}, files: [], byPath: {}, notes: {summary: '', files: {}}, skipped: [],
   threads: {}, annos: {}, verdicts: {}, threadEls: {}, sel: null, composer: null, actbar: null, directEdit: null,
-  collapsed: {}, hideAnno: {}, texProse: {}, pdfOpen: false, pdfLoadedKey: '', pdfHeadHtml: '',
+  collapsed: {}, hideAnno: {}, texProse: {}, expandedFiles: {}, pdfOpen: false, pdfLoadedKey: '', pdfHeadHtml: '',
   pdfDoc: null, pdfZoom: 1, pdfRenderGen: 0,
   link: 'ok', booted: false, newRoundBanner: null, draftComment: '',
   features: [], lookup: null, lookupPick: null,
@@ -1152,6 +1161,10 @@ async function boot() {
   renderAll();
   syncLatex(S.latex, firstBoot);
   S.booted = true;
+  const toReexpand = Object.keys(S.expandedFiles).filter(p => S.byPath[p]);
+  if (toReexpand.length) {
+    await Promise.all(toReexpand.map(p => expandFileInline(p).catch(() => {})));
+  }
   if (y) window.scrollTo(0, y);
   syncLang();
 }
@@ -1370,8 +1383,10 @@ function fileItemHTML(f) {
   const nChange = open.filter(t => t.kind === 'change').length, nQ = open.length - nChange;
   const cut = f.path.lastIndexOf('/');
   const dir = cut >= 0 ? f.path.slice(0, cut + 1) : '', base = f.path.slice(cut + 1);
+  const stChar = f.unchanged ? '·' : (f.untracked ? 'U' : f.status);
+  const stCls = f.unchanged ? 'N' : (f.untracked ? 'U' : f.status);
   return `<a class="fi ${v ? 'v-' + v : ''}" href="#" data-act="goto-file" data-path="${esc(f.path)}" title="${esc(f.path)}">
-    <span class="st st-${f.untracked ? 'U' : f.status}" title="${f.untracked ? esc(T('side.untracked')) : ''}">${f.untracked ? 'U' : f.status}</span>
+    <span class="st st-${stCls}" title="${f.untracked ? esc(T('side.untracked')) : f.unchanged ? esc(T('file.unchanged')) : ''}">${stChar}</span>
     <span class="fname"><span class="base">${esc(base)}</span><span class="dir">${esc(dir)}</span></span>
     <span class="fmeta">${isEditedFile(f.path) ? `<span title="${esc(T('file.edited'))}">✏️</span>` : ''}${nChange ? `<span>🚩${nChange}</span>` : ''}${nQ ? `<span>💬${nQ}</span>` : ''}${v === 'ok' ? '<span class="b-ok">✓</span>' : v === 'rewrite' ? '<span class="b-bad">✗</span>' : ''}</span></a>`;
 }
@@ -1379,10 +1394,11 @@ function renderSidebar() {
   const q = $('#filter').value.trim().toLowerCase();
   const items = S.files.filter(f => !q || f.path.toLowerCase().includes(q)).map(fileItemHTML).join('');
   $('#filelist').innerHTML = items || `<div class="muted small pad">${esc(T('side.noMatch'))}</div>`;
-  const ok = S.files.filter(f => (S.verdicts[f.path] || {}).state === 'ok').length;
+  const diffFiles = S.files.filter(f => !f.unchanged);
+  const ok = diffFiles.filter(f => (S.verdicts[f.path] || {}).state === 'ok').length;
   const open = Object.values(S.threads).filter(t => !t.resolved && !floating(t));
   const changes = open.filter(t => t.kind === 'change').length;
-  $('#progress').innerHTML = T('side.progress', ok, S.files.length) + (changes ? ` · 🚩 ${changes}` : '') + (open.length - changes ? ` · 💬 ${open.length - changes}` : '');
+  $('#progress').innerHTML = T('side.progress', ok, diffFiles.length) + (changes ? ` · 🚩 ${changes}` : '') + (open.length - changes ? ` · 💬 ${open.length - changes}` : '');
   markActive();
 }
 function renderBanners() {
@@ -1464,20 +1480,24 @@ function fileHeadHTML(f) {
   const tip = key => `title="${esc(T(key))}"`;
   const lbl = key => `<span class="lbl">${esc(T(key))}</span>`;
   const prose = isTexFile(f) && texProseOn(f.path);
+  const stChar = f.unchanged ? '·' : (f.untracked ? 'U' : f.status);
+  const stCls = f.unchanged ? 'N' : (f.untracked ? 'U' : f.status);
   return `<button class="fold" data-act="fold" ${tip('file.foldTip')}>▾</button>
-    <span class="st st-${f.untracked ? 'U' : f.status}">${f.untracked ? 'U' : f.status}</span>
+    <span class="st st-${stCls}">${stChar}</span>
     <span class="path mono" data-act="fold">${name}</span>
     ${f.untracked ? `<span class="chip tiny">${esc(T('file.untracked'))}</span>` : ''}
+    ${f.unchanged ? `<span class="chip tiny">${esc(T('file.unchanged'))}</span>` : ''}
     ${isEditedFile(f.path) ? `<span class="chip tiny c-edit">✏️ ${esc(T('file.edited'))}</span>` : ''}
-    <span class="cnt"><span class="add">+${f.additions}</span> <span class="del">−${f.deletions}</span></span>
+    ${f.unchanged ? '' : `<span class="cnt"><span class="add">+${f.additions}</span> <span class="del">−${f.deletions}</span></span>`}
     <span class="spacer"></span>
+    ${isTexFile(f) && !f.unchanged && !S.repo.patch ? `<button class="btn sm ghost ${f.fullExpanded ? 'tex-on' : ''}" data-act="toggle-full-inline" ${tip('file.expandFullTip')}>↕${lbl(f.fullExpanded ? 'file.collapseHunks' : 'file.expandFull')}</button>` : ''}
     ${isTexFile(f) ? `<button class="btn sm ghost ${prose ? 'tex-on' : ''}" data-act="toggle-tex-prose" ${tip('tex.proseTip')}>📖${lbl('tex.prose')}</button>` : ''}
-    ${f.rows.length && S.ai.available ? `<button class="btn sm ghost" data-act="annotate-file" ${tip('file.annotateTip')}>📖${lbl('file.annotate')}</button>` : ''}
-    <button class="btn sm ghost" data-act="ask-file" ${tip('file.askTip')}>❓${lbl('file.ask')}</button>
-    ${S.repo.patch ? '' : `<button class="btn sm ghost" data-act="view-file" ${tip('file.viewTip')}>🗎${lbl('file.view')}</button>`}
+    ${!f.unchanged && f.rows.length && S.ai.available ? `<button class="btn sm ghost" data-act="annotate-file" ${tip('file.annotateTip')}>📖${lbl('file.annotate')}</button>` : ''}
+    ${f.unchanged ? '' : `<button class="btn sm ghost" data-act="ask-file" ${tip('file.askTip')}>❓${lbl('file.ask')}</button>`}
+    ${S.repo.patch || f.unchanged ? '' : `<button class="btn sm ghost" data-act="view-file" ${tip('file.viewTip')}>🗎${lbl('file.view')}</button>`}
     ${canEditFile(f) ? `<button class="btn sm ghost" data-act="edit-file" ${tip('file.editTip')}>✏️${lbl('file.edit')}</button>` : ''}
-    <button class="btn sm verdict-ok ${v === 'ok' ? 'on' : ''}" data-act="verdict-ok" ${tip('file.okTip')}>✓${lbl('file.ok')}</button>
-    <button class="btn sm verdict-bad ${v === 'rewrite' ? 'on' : ''}" data-act="verdict-bad" ${tip('file.badTip')}>✗${lbl('file.bad')}</button>`;
+    ${f.unchanged ? '' : `<button class="btn sm verdict-ok ${v === 'ok' ? 'on' : ''}" data-act="verdict-ok" ${tip('file.okTip')}>✓${lbl('file.ok')}</button>`}
+    ${f.unchanged ? '' : `<button class="btn sm verdict-bad ${v === 'rewrite' ? 'on' : ''}" data-act="verdict-bad" ${tip('file.badTip')}>✗${lbl('file.bad')}</button>`}`;
 }
 function refreshFileHead(f, sec = fileSec(f.path)) {
   if (!sec) return;
@@ -2110,13 +2130,109 @@ function renderPdfPane() {
     body.innerHTML = `<div class="pdf-empty"><button class="btn primary" data-act="pdf-recompile">↻ ${esc(T('pdf.recompile'))}</button></div>`;
   }
 }
-async function jumpFromPdf(path, line) {
+function buildFullContextHunk(origHunks, text) {
+  const newLines = text.replace(/\r\n/g, '\n').split('\n');
+  if (newLines.length > 1 && newLines[newLines.length - 1] === '') newLines.pop();
+  const N = newLines.length;
+  const hunks = (origHunks || []).slice().sort((a, b) => (a.newStart || 0) - (b.newStart || 0));
+  const merged = [];
+  let curNew = 1, curOld = 1;
+  for (const h of hunks) {
+    const hNew = h.newStart || 0, hNewCnt = h.newCount || 0;
+    const hOld = h.oldStart || 0, hOldCnt = h.oldCount || 0;
+    const gapEnd = hNewCnt > 0 ? (hNew - 1) : hNew;
+    for (let ln = curNew; ln <= gapEnd && ln <= N; ln++) {
+      merged.push([' ', curOld + (ln - curNew), ln, newLines[ln - 1]]);
+    }
+    for (const r of (h.rows || [])) merged.push(r);
+    curNew = Math.max(curNew, hNewCnt > 0 ? (hNew + hNewCnt) : (hNew + 1));
+    curOld = Math.max(curOld, hOldCnt > 0 ? (hOld + hOldCnt) : (hOld + 1));
+  }
+  for (let ln = curNew; ln <= N; ln++) {
+    merged.push([' ', curOld + (ln - curNew), ln, newLines[ln - 1]]);
+  }
+  return [{header: `@@ L1–L${N} @@`, oldStart: 1, oldCount: Math.max(0, curOld + Math.max(0, N - curNew + 1) - 1),
+           newStart: 1, newCount: N, rows: merged}];
+}
+function rebuildFileRows(f) {
+  f.rows = []; f.hunkStart = [];
+  f.hunks.forEach((h, hi) => {
+    f.hunkStart.push(f.rows.length);
+    for (const r of h.rows) f.rows.push({t: r[0], o: r[1], n: r[2], s: r[3], noeol: r.length > 4, h: hi, i: f.rows.length});
+  });
+  f.rowEls = null;
+  f.painted = false;
+}
+async function expandFileInline(path) {
+  const existing = S.byPath[path];
+  if (existing && existing.fullExpanded) return existing;
+  const data = await api('GET', `api/file?path=${encodeURIComponent(path)}&side=new`);
+  if (existing) {
+    if (!existing._origHunks) existing._origHunks = existing.hunks;
+    existing.hunks = buildFullContextHunk(existing._origHunks, data.text);
+    existing.fullExpanded = true;
+    S.expandedFiles[path] = true;
+    rebuildFileRows(existing);
+    const sec = fileSec(path);
+    if (sec) {
+      S.collapsed[path] = false;
+      sec.classList.remove('folded');
+      refreshFileHead(existing, sec);
+      buildRows(existing, sec);
+      paintFile(existing);
+      placeExtras(path);
+    }
+    return existing;
+  }
+  const f = {
+    path, oldPath: path, status: 'N', additions: 0, deletions: 0,
+    binary: false, skipped: null, meta: [], untracked: false,
+    unchanged: true, fullExpanded: true, hash: data.hash,
+    hunks: buildFullContextHunk([], data.text),
+  };
+  S.files.push(f);
+  prepFile(f, S.files.length - 1);
+  S.collapsed[path] = false;
+  const box = $('#files');
+  const empty = box && box.querySelector('.empty');
+  if (empty) empty.remove();
+  const sec = fileSection(f);
+  box.appendChild(sec);
+  if (io) io.observe(sec.querySelector('.file-body'));
+  paintFile(f);
+  placeExtras(path);
+  renderSidebar();
+  return f;
+}
+async function toggleFullInline(path) {
   const f = S.byPath[path];
-  if (f) {
-    let r = f.rows.find(x => x.n === line);
+  if (!f || f.unchanged) return;
+  if (S.directEdit && S.directEdit.path === path) cancelDirectEdit();
+  if (f.fullExpanded && f._origHunks) {
+    f.hunks = f._origHunks;
+    f.fullExpanded = false;
+    delete S.expandedFiles[path];
+    rebuildFileRows(f);
+    const sec = fileSec(path);
+    if (sec) {
+      refreshFileHead(f, sec);
+      if (!sec.classList.contains('folded')) { buildRows(f, sec); paintFile(f); placeExtras(path); }
+    }
+    return;
+  }
+  await expandFileInline(path);
+}
+async function jumpFromPdf(path, line) {
+  closeModal();
+  let f = S.byPath[path];
+  let r = f ? f.rows.find(x => x.n === line) : null;
+  const wasOutside = !f;
+  const wasGap = !!(f && !r);
+  if (!r) {
+    f = await expandFileInline(path);
+    r = f.rows.find(x => x.n === line);
     if (!r) {
-      // SyncTeX can land 1-4 lines above/below a paragraph or equation start; match closest diff row if nearby
-      let best = null, bestDist = 6;
+      let best = null, bestDist = Infinity;
       for (const x of f.rows) {
         if (x.n == null) continue;
         const d = Math.abs(x.n - line);
@@ -2124,24 +2240,17 @@ async function jumpFromPdf(path, line) {
       }
       r = best;
     }
-    if (r) {
-      closeModal();
-      setFold(path, false);
-      if (!f.rowEls) { buildRows(f); placeExtras(path); }
-      const el = f.rowEls[r.i];
-      if (el) {
-        el.scrollIntoView({block: 'center', behavior: 'smooth'});
-        flash(el);
-        toast(T('pdf.syncJump', path, r.n || line, ''), 'ok');
-        return;
-      }
-    }
-    await viewFile(path, 'new', line);
-    toast(T('pdf.syncJump', path, line, T('pdf.syncUnchanged')), 'ok');
-    return;
   }
-  await viewFile(path, 'new', line);
-  toast(T('pdf.syncJump', path, line, T('pdf.syncOutside')), 'ok');
+  if (!f || !r) { toast(T('toast.notInDiff')); return; }
+  setFold(path, false);
+  if (!f.rowEls) { buildRows(f); paintFile(f); placeExtras(path); }
+  const el = f.rowEls[r.i];
+  if (el) {
+    el.scrollIntoView({block: 'center', behavior: 'smooth'});
+    flash(el);
+    const extra = wasOutside ? T('pdf.syncOutside') : (wasGap ? T('pdf.syncUnchanged') : '');
+    toast(T('pdf.syncJump', path, r.n || line, extra), 'ok');
+  }
 }
 async function handlePdfPageClick(pageEl, clientX, clientY) {
   if (!S.latex || !S.latex.canSynctex) return;
@@ -2923,6 +3032,7 @@ const ACTIONS = {
   'pdf-zoom-out': () => { S.pdfZoom = Math.max(0.65, Math.round(((S.pdfZoom || 1) - 0.15) * 100) / 100); rerenderPdfZoom(); },
   'pdf-zoom-reset': () => { S.pdfZoom = 1; rerenderPdfZoom(); },
   'toggle-tex-prose': el => toggleTexProse(fileOf(el).path),
+  'toggle-full-inline': el => toggleFullInline(fileOf(el).path),
   'goto-file': el => gotoFile(el.dataset.path),
   'fold': el => { const sec = el.closest('section.file'); setFold(sec.dataset.path, !sec.classList.contains('folded')); },
   'overview': () => overview(),
