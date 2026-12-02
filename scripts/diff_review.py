@@ -18,10 +18,12 @@ if sys.version_info < (3, 7):
     sys.exit("diff-review needs Python >= 3.7 (on Alliance clusters: module load python)")
 
 import argparse
+import collections
 import difflib
 import fnmatch
 import getpass
 import glob
+import gzip
 import hashlib
 import hmac
 import html
@@ -1555,6 +1557,240 @@ def _norm_tex_ref(base_dir, ref):
     return joined if joined.lower().endswith(".tex") else (joined + ".tex")
 
 
+# SyncTeX between the PDF and the source. synctex reports and takes file names and lines; three
+# things stand between those and the repo files the review shows: the source tree may be a temporary
+# git checkout (reviewing a commit range), the red/blue PDF is typeset from one big latexdiff file,
+# and the bibliography comes from a .bbl that BibTeX wrote.
+
+LATEXDIFF_MARKER_RE = re.compile(r"\\DIF(?:add|del|mod)(?:begin|end)(?:FL)? ?")
+LATEXDIFF_SPAN_RE = re.compile(r"\\DIF(add|del)(?:FL)?\{")
+TEX_INPUT_CMD_RE = re.compile(r"\\(?:input|include|subfile)\s*\{([^}\n]+)\}")
+
+
+def closing_brace(text, start):
+    """Index of the } that closes the { just before `start` (len(text) if it never closes)."""
+    depth, i = 1, start
+    while i < len(text):
+        c = text[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return len(text)
+
+
+def strip_latexdiff_markup(text):
+    """What a latexdiff file shows of the new document: deleted text and latexdiff's markup removed.
+
+    Every line break stays, so line k of the result is what is left of line k of the file."""
+    # latexdiff wraps commands inside changed text as \mbox{%DIFAUXCMD <newline> \cite{..}}\hskip0pt%DIFAUXCMD
+    text = text.replace("\\mbox{%DIFAUXCMD\n", "\n").replace("}\\hskip0pt%DIFAUXCMD", "")
+    text = re.sub(r"(?<!\\)%DIF.*", "", text)  # its comments, including the deleted commands it comments out
+    text = LATEXDIFF_MARKER_RE.sub("", text)
+    out, pos = [], 0
+    while True:
+        m = LATEXDIFF_SPAN_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            return "".join(out)
+        out.append(text[pos:m.start()])
+        end = closing_brace(text, m.end())
+        inner = text[m.end():end]
+        out.append(inner if m.group(1) == "add" else "\n" * inner.count("\n"))
+        pos = end + 1
+
+
+def flatten_tex(root, main):
+    """main's lines with the files it \\input-s spliced in, the way `latexdiff --flatten` does.
+
+    Each line comes as (text, file, line in that file), so a line of the result can be traced back."""
+    out = []
+    base = os.path.dirname(main)  # TeX looks \input names up from where it runs: main's directory
+
+    def splice(rel, depth):
+        try:
+            lines = read_text(os.path.join(root, rel)).split("\n")
+        except OSError:
+            return False
+        for k, line in enumerate(lines, 1):
+            m = TEX_INPUT_CMD_RE.search(line)
+            if not m or depth >= 8 or "%" in line[:m.start()].replace("\\%", ""):
+                out.append((line, rel, k))
+                continue
+            child = _norm_tex_ref(base, m.group(1))
+            if not os.path.isfile(os.path.join(root, child)):
+                child = os.path.normpath(os.path.join(base, m.group(1).strip())).replace(os.sep, "/")
+            before, after = line[:m.start()], line[m.end():]
+            if before.strip():
+                out.append((before, rel, k))
+            if not splice(child, depth + 1):
+                out.append((line, rel, k))
+            if after.strip():
+                out.append((after, rel, k))
+        return True
+
+    splice(main, 0)
+    return out
+
+
+def match_lines_by_words(a, i1, i2, b, j1, j2):
+    """Pair each line a[i1:i2] with the line of b[j1:j2] that most of its words come from.
+
+    A line none of whose words match takes the pair of the line before it."""
+    words_a, owner_a, words_b, owner_b = [], [], [], []
+    for i in range(i1, i2):
+        for w in a[i].split():
+            words_a.append(w)
+            owner_a.append(i)
+    for j in range(j1, j2):
+        for w in b[j].split():
+            words_b.append(w)
+            owner_b.append(j)
+    votes = collections.defaultdict(collections.Counter)
+    for block in difflib.SequenceMatcher(None, words_a, words_b, autojunk=False).get_matching_blocks():
+        for k in range(block.size):
+            votes[owner_a[block.a + k]][owner_b[block.b + k]] += 1
+    pairs, last = {}, j1
+    for i in range(i1, i2):
+        if votes[i]:
+            last = votes[i].most_common(1)[0][0]
+        pairs[i] = last
+    return pairs
+
+
+def latexdiff_line_origins(diff_text, root, main):
+    """For each line of a `latexdiff --flatten` file, the (file, line) of the new source it shows.
+
+    Lines equal to a source line map to it; inside a changed stretch, lines are matched word by word.
+    Deleted text and latexdiff's own lines map to the source line where they sit."""
+    source = flatten_tex(root, main)
+    if not source:
+        return []
+    shown = [" ".join(s.split()) for s in strip_latexdiff_markup(diff_text).split("\n")]
+    flat = [" ".join(s.split()) for s, _, _ in source]
+    origins = [None] * len(shown)
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, shown, flat, autojunk=False).get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                origins[i1 + k] = source[j1 + k][1:]
+        elif tag == "replace":
+            for i, j in match_lines_by_words(shown, i1, i2, flat, j1, j2).items():
+                origins[i] = source[j][1:]
+        elif tag == "delete":
+            for i in range(i1, i2):
+                origins[i] = source[min(j1, len(source) - 1)][1:]
+    return origins
+
+
+def nearest_origin(origins, path, line):
+    """The 1-based line of a latexdiff file that shows line `line` of `path`, or the nearest line of
+    `path` it shows; None if it shows nothing of `path`."""
+    best, best_dist = None, None
+    for i, origin in enumerate(origins):
+        if origin and origin[0] == path:
+            dist = abs(origin[1] - line)
+            if best_dist is None or dist < best_dist:
+                best, best_dist = i + 1, dist
+                if dist == 0:
+                    break
+    return best
+
+
+def bib_key_at(bbl_text, line):
+    """The citation key of the \\bibitem whose entry covers `line` of a .bbl file."""
+    upto = "\n".join(bbl_text.split("\n")[:line])
+    start = upto.rfind("\\bibitem")
+    if start < 0:
+        return None
+    rest = bbl_text[start + len("\\bibitem"):].lstrip()
+    if rest.startswith("["):  # natbib's label, e.g. [Black et~al.(2025{\natexlab{a}})Black, Brown]
+        depth, i = 0, 1
+        while i < len(rest) and not (rest[i] == "]" and depth == 0):
+            depth += {"{": 1, "}": -1}.get(rest[i], 0)
+            i += 1
+        rest = rest[i + 1:].lstrip()
+    if not rest.startswith("{"):
+        return None
+    return rest[1:closing_brace(rest, 1)].strip() or None
+
+
+def find_bib_entry(root, key):
+    """(file, line) of the `@type{key,` entry in the .bib files under root, or None."""
+    entry = re.compile(r"^[ \t]*@\w+\s*[{(]\s*" + re.escape(key) + r"\s*,", re.M)
+    root_abs = os.path.abspath(root)
+    for cur, dirs, files in os.walk(root_abs):
+        rel_dir = os.path.relpath(cur, root_abs)
+        depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in TEX_SKIP_DIRS and depth < 4)
+        for name in sorted(files):
+            if not name.lower().endswith(".bib"):
+                continue
+            full = os.path.join(cur, name)
+            try:
+                text = read_text(full)
+            except OSError:
+                continue
+            m = entry.search(text)
+            if m:
+                return os.path.relpath(full, root_abs).replace(os.sep, "/"), text.count("\n", 0, m.start()) + 1
+    return None
+
+
+def path_inside(path, root):
+    """`path` relative to `root` with / separators, or None if it is not inside root."""
+    real_root, real = os.path.realpath(root), os.path.realpath(path)
+    if real.startswith(real_root + os.sep):
+        return os.path.relpath(real, real_root).replace(os.sep, "/")
+    return None
+
+
+def synctex_inputs(pdf_path):
+    """The source file names a PDF's SyncTeX data records: TeX's own, absolute and maybe with /./ in them."""
+    stem = os.path.splitext(pdf_path)[0]
+    for path, opener in ((stem + ".synctex.gz", gzip.open), (stem + ".synctex", open)):
+        if os.path.isfile(path):
+            with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+                return [ln.rstrip("\n").split(":", 2)[2] for ln in fh if ln.startswith("Input:") and ln.count(":") >= 2]
+    return []
+
+
+def synctex_boxes(view_output):
+    """The boxes `synctex view` prints, as {page, x, y, w, h} in PDF points from the page's top-left.
+
+    synctex gives each box's baseline origin (h, v), width W and height H above the baseline. Along
+    with the lines it also gives what holds them, a column or the whole page body, often first and
+    sometimes on the page before; those are dropped when there are line-sized boxes."""
+    records, rec = [], None
+    for ln in view_output.splitlines():
+        key, _, val = ln.partition(":")
+        try:
+            if key == "Page":
+                rec = {"page": int(val)}
+                records.append(rec)
+            elif rec is not None and key in ("h", "v", "W", "H"):
+                rec[key] = float(val)
+        except ValueError:
+            rec = None
+    boxes, seen = [], set()
+    for r in records:
+        if r.get("W", 0) <= 0 or r.get("H", 0) <= 0 or "h" not in r or "v" not in r:
+            continue
+        box = {"page": r["page"], "x": round(r["h"], 1), "y": round(r["v"] - r["H"], 1),
+               "w": round(r["W"], 1), "h": round(r["H"], 1)}
+        key = tuple(box.values())
+        if key not in seen:
+            seen.add(key)
+            boxes.append(box)
+    lines = [b for b in boxes if b["h"] <= 180]  # a column is 400+ pt tall, a display equation well under 180
+    return lines or boxes
+
+
 def find_tex_mains(root, changed_paths):
     """Find candidate main .tex files (containing \\documentclass) ranked by relevance to changed files."""
     changed_set = {p.replace(os.sep, "/") for p in changed_paths}
@@ -1664,6 +1900,8 @@ class LatexCompiler:
         self.duration = 0.0
         self.pdf_version = 0
         self.pdf_paths = {}
+        self._names = {}  # pdf path -> (its mtime, the source names its SyncTeX data records)
+        self.diff_maps = {}  # main -> (latexdiff file, the source line each of its lines shows)
         self._gen = 0
         self._proc = None
 
@@ -1799,7 +2037,8 @@ class LatexCompiler:
             rc, log = rc2, log1 + "\n--- pass 2 ---\n" + log2
         if cancelled:
             return rc, log, None, True
-        fresh_pdf = is_valid_pdf(pdf_path) and os.path.getmtime(pdf_path) >= t0
+        # latexmk exits 0 without writing anything when the PDF is already up to date (say, after a restart)
+        fresh_pdf = is_valid_pdf(pdf_path) and (rc == 0 or os.path.getmtime(pdf_path) >= t0)
         return rc, log, (pdf_path if fresh_pdf else None), False
 
     def _resolve_refs(self):
@@ -1831,6 +2070,7 @@ class LatexCompiler:
             if not self.tools.get(engine) and not self.tools.get("latexmk"):
                 engine = next((e for e in ("pdflatex", "xelatex", "lualatex") if self.tools.get(e)), "pdflatex")
             key_hash = hashlib.sha1(main.encode("utf-8")).hexdigest()[:10]
+            diff_map = None
             if mode == "current":
                 outdir = private_dir(os.path.join(self.app.state_dir, "latex-build", key_hash))
                 cwd = os.path.dirname(new_main)
@@ -1882,6 +2122,10 @@ class LatexCompiler:
                 if not diff_out:
                     raise RuntimeError("latexdiff failed: " + (diff_log.strip() or "empty output")[:500])
                 write_atomic(diff_tex, diff_out)
+                try:
+                    diff_map = (diff_tex, latexdiff_line_origins(diff_out, new_root, main))
+                except Exception:  # clicks on this PDF lose their line map; the PDF itself is fine
+                    traceback.print_exc()
                 rc, compile_log, pdf_path, cancelled = self._compile_tex_file(
                     gen, diff_tex, cwd, outdir, env, engine, force=True)
                 log = (diff_log + "\n" + compile_log).strip()
@@ -1896,6 +2140,8 @@ class LatexCompiler:
                 self.log = log[-40000:]
                 if pdf_path:
                     self.pdf_paths[(main, mode)] = pdf_path
+                    if mode == "diff":
+                        self.diff_maps[main] = diff_map
                     self.pdf_version += 1
                     self.status = "ok"
                     self.error = ""
@@ -1936,92 +2182,87 @@ class LatexCompiler:
         fname = "%s%s.pdf" % (stem, "-diff" if m == "diff" else "")
         return data, fname
 
-    @staticmethod
-    def _clean_latexdiff_line(line):
-        s = re.sub(r"\\DIF(?:add|del)(?:begin|end)(?:FL)?\b", "", line)
-        # Drop deleted spans and unwrap added spans so we match the current .tex text
-        for _ in range(4):
-            s2 = re.sub(r"\\DIFdel(?:FL)?\{[^{}]*\}", "", s)
-            s2 = re.sub(r"\\DIFadd(?:FL)?\{([^{}]*)\}", r"\1", s2)
-            if s2 == s:
-                break
-            s = s2
-        return re.sub(r"\s+", " ", s).strip()
-
-    def _map_diff_line(self, diff_tex_path, line_no):
-        try:
-            lines = read_text(diff_tex_path).splitlines()
-        except OSError:
-            return None
-        if not lines or line_no < 1:
-            return None
-        idx = min(line_no, len(lines)) - 1
-        needle = self._clean_latexdiff_line(lines[idx])
-        if len(needle) < 8:
-            for delta in (-1, 1, -2, 2):
-                j = idx + delta
-                if 0 <= j < len(lines):
-                    cand = self._clean_latexdiff_line(lines[j])
-                    if len(cand) > len(needle):
-                        needle = cand
-        if len(needle) < 4:
-            return None
-        root_abs = os.path.abspath(self.app.repo.root)
-        ordered = [p for p in self.app.by_path if p.lower().endswith(".tex")]
-        seen = set(ordered)
-        for cur, dirs, files in os.walk(root_abs):
-            rel_dir = os.path.relpath(cur, root_abs)
-            depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
-            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in TEX_SKIP_DIRS and depth < 4)
-            for name in sorted(files):
-                if name.lower().endswith(".tex"):
-                    rel = os.path.relpath(os.path.join(cur, name), root_abs).replace(os.sep, "/")
-                    if rel not in seen:
-                        seen.add(rel)
-                        ordered.append(rel)
-        best = None
-        ntoks = set(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]{3,}", needle.lower()))
-        for rel in ordered:
-            full = os.path.join(root_abs, rel)
-            try:
-                flines = read_text(full).splitlines()
-            except OSError:
-                continue
-            for k, ln in enumerate(flines, 1):
-                norm = re.sub(r"\s+", " ", ln).strip()
-                if not norm:
-                    continue
-                if needle == norm or (len(needle) >= 16 and (needle in norm or norm in needle)):
-                    return (rel, k)
-                if ntoks:
-                    ltoks = set(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]{3,}", norm.lower()))
-                    if ltoks:
-                        overlap = len(ntoks & ltoks) / max(len(ntoks), len(ltoks))
-                        if overlap >= 0.55 and (best is None or overlap > best[0]):
-                            best = (overlap, rel, k)
-        return (best[1], best[2]) if best else None
-
-    def synctex_locate(self, page, x, y, mode=None):
-        """Reverse SyncTeX: map a click (page, x_pt, y_pt) on the PDF to repo-relative (file, line)."""
-        synctex_bin = self.tools.get("synctex")
-        if not synctex_bin:
+    def _build(self, mode):
+        """The PDF shown in `mode`, the red/blue PDF's line map, and the main file."""
+        if not self.tools.get("synctex"):
             raise ApiError(400, self.app.tr("这台机器上没找到 synctex 工具", "synctex binary not found"))
-        if page < 1 or x < 0 or y < 0:
-            raise ApiError(400, "bad synctex coordinates")
         with self.lock:
             m = mode if mode in ("current", "diff") else self.mode
             pdf_path = self.pdf_paths.get((self.main, m))
+            diff_map = self.diff_maps.get(self.main) if m == "diff" else None
             main = self.main
         if not pdf_path or not is_valid_pdf(pdf_path):
             raise ApiError(404, self.app.tr("PDF 还没有编译好", "PDF has not been compiled yet"))
+        return pdf_path, diff_map, main
+
+    def _synctex(self, args, pdf_path):
         pdf_dir = os.path.dirname(pdf_path)
-        cmd = [synctex_bin, "edit", "-o", "%d:%.2f:%.2f:%s" % (page, x, y, pdf_path)]
         try:
-            proc = subprocess.run(cmd, cwd=pdf_dir, env=tex_env(self.tools, [pdf_dir]),
+            proc = subprocess.run([self.tools["synctex"]] + args, cwd=pdf_dir, env=tex_env(self.tools, [pdf_dir]),
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=6)
         except subprocess.TimeoutExpired:
             raise ApiError(504, "synctex timed out")
-        out = proc.stdout.decode("utf-8", "replace")
+        return proc.stdout.decode("utf-8", "replace")
+
+    def _repo_path(self, name):
+        """The repo path of a source file synctex names: one in the repo itself, or in a checkout of a
+        commit range made for typesetting (state_dir/dr-new-*/), even one deleted since. latexmk
+        keeps a PDF whose sources haven't changed, so it may come from any of them."""
+        rel = path_inside(name, self.app.repo.root)
+        if rel:
+            return rel
+        inner = path_inside(name, self.app.state_dir) or ""
+        if inner.startswith("dr-new-") and "/" in inner:
+            return inner.split("/", 1)[1]
+        return None
+
+    def _synctex_name(self, pdf_path, rel):
+        """The name the PDF's SyncTeX data gives repo file `rel`; synctex finds a file only by that name."""
+        try:
+            stamp = os.path.getmtime(pdf_path)
+        except OSError:
+            stamp = None
+        cached = self._names.get(pdf_path)
+        if not cached or cached[0] != stamp:
+            cached = self._names[pdf_path] = (stamp, synctex_inputs(pdf_path))
+        for name in cached[1]:
+            if self._repo_path(name) == rel:
+                return name
+        return os.path.join(self.app.repo.root, rel)
+
+    def _source_line(self, name, line, diff_map, main):
+        """The repo file and line behind a file name and line that synctex reports; None if it's outside
+        the repo. A bibliography entry that can't be traced to a .bib file raises an ApiError saying why."""
+        if not os.path.isabs(name):
+            name = os.path.join(self.app.repo.root, os.path.dirname(main), name)
+        path = os.path.normpath(name)
+        if diff_map and path == os.path.normpath(diff_map[0]):
+            origins = diff_map[1]
+            return origins[line - 1] if line <= len(origins) else None
+        rel = self._repo_path(path)
+        if rel:
+            return rel, line
+        if path.lower().endswith(".bbl"):  # the bibliography: BibTeX wrote it from entries in .bib files
+            try:
+                key = bib_key_at(read_text(path), line)
+            except OSError:
+                key = None
+            if not key:
+                raise ApiError(404, self.app.tr("这里是参考文献列表的标题，没有对应的 .bib 条目",
+                                                "This is the bibliography's heading; it has no .bib entry"))
+            hit = find_bib_entry(self.app.repo.root, key)
+            if not hit:
+                raise ApiError(404, self.app.tr("仓库的 .bib 文件里没有 %s 这一条", "%s is not in the repository's .bib files")
+                               % key)
+            return hit
+        return None
+
+    def synctex_locate(self, page, x, y, mode=None):
+        """Reverse SyncTeX: map a click (page, x_pt, y_pt) on the PDF to repo-relative (file, line)."""
+        if page < 1 or x < 0 or y < 0:
+            raise ApiError(400, "bad synctex coordinates")
+        pdf_path, diff_map, main = self._build(mode)
+        out = self._synctex(["edit", "-o", "%d:%.2f:%.2f:%s" % (page, x, y, pdf_path)], pdf_path)
         inp, line_no = None, 0
         for ln in out.splitlines():
             if ln.startswith("Input:") and inp is None:
@@ -2034,26 +2275,32 @@ class LatexCompiler:
         if not inp or line_no < 1:
             raise ApiError(404, self.app.tr("这个位置没有对应的源码行（可能是空白处或图片）",
                                             "No source line found for this PDF position"))
-        norm_inp = os.path.normpath(inp)
-        root_real = os.path.realpath(self.app.repo.root)
-        real_inp = os.path.realpath(norm_inp) if os.path.exists(norm_inp) else norm_inp
-        rel = None
-        approx = False
-        if real_inp.startswith(root_real + os.sep):
-            rel = os.path.relpath(real_inp, root_real).replace(os.sep, "/")
-        elif m == "diff" and os.path.isfile(norm_inp):
-            hit = self._map_diff_line(norm_inp, line_no)
-            if hit:
-                rel, line_no = hit
-                approx = True
-        if not rel:
-            # Handle range-mode temp tree or relative paths inside main's directory
-            cand = os.path.normpath(os.path.join(os.path.dirname(os.path.join(root_real, main)), os.path.basename(norm_inp)))
-            if os.path.isfile(cand) and os.path.realpath(cand).startswith(root_real + os.sep):
-                rel = os.path.relpath(os.path.realpath(cand), root_real).replace(os.sep, "/")
-        if not rel:
-            raise ApiError(404, self.app.tr("点击位置指向仓库外文件：%s", "Clicked location is outside this repository: %s") % os.path.basename(norm_inp))
-        return {"file": rel, "line": line_no, "inDiff": rel in self.app.by_path, "approx": approx}
+        hit = self._source_line(inp, line_no, diff_map, main)
+        if not hit:
+            raise ApiError(404, self.app.tr("点击位置指向仓库外文件：%s", "Clicked location is outside this repository: %s")
+                           % os.path.basename(inp))
+        rel, line_no = hit
+        return {"file": rel, "line": line_no, "inDiff": rel in self.app.by_path}
+
+    def synctex_view(self, path, line, mode=None):
+        """Forward SyncTeX: the boxes on the PDF where line `line` of repo file `path` is typeset."""
+        rel = os.path.normpath(str(path or "")).replace(os.sep, "/")
+        if line < 1 or not path or rel.startswith("../") or os.path.isabs(rel):
+            raise ApiError(400, "bad file or line")
+        pdf_path, diff_map, _ = self._build(mode)
+        names = []
+        if diff_map:
+            diff_line = nearest_origin(diff_map[1], rel, line)
+            if diff_line:
+                names.append((diff_map[0], diff_line))
+        names.append((self._synctex_name(pdf_path, rel), line))  # the file itself, also where latexdiff didn't flatten it
+        for name, ln in names:
+            for nxt in range(ln, ln + 3):  # a line like \begin{equation} typesets nothing; what follows does
+                out = self._synctex(["view", "-i", "%d:0:%s" % (nxt, name), "-o", pdf_path], pdf_path)
+                boxes = synctex_boxes(out)
+                if boxes:
+                    return {"boxes": boxes[:60]}
+        return {"boxes": []}
 
     def describe(self, include_log=False):
         with self.lock:
@@ -2064,6 +2311,7 @@ class LatexCompiler:
                 "available": self.available,
                 "canDiff": self._can_diff(),
                 "canSynctex": bool(self.tools.get("synctex")),
+                "canSyncView": bool(self.tools.get("synctex")),
                 "mains": list(self.mains),
                 "main": self.main,
                 "mode": self.mode,
@@ -2930,6 +3178,8 @@ ROUTES = {
     ("GET", "/api/latex/status"): lambda app, body, q: app.latex.describe(include_log=bool((q.get("log") or [""])[0])),
     ("GET", "/api/latex/synctex"): lambda app, body, q: app.latex.synctex_locate(
         query_int(q, "page"), query_float(q, "x"), query_float(q, "y"), (q.get("mode") or [""])[0] or None),
+    ("GET", "/api/latex/synctex-view"): lambda app, body, q: app.latex.synctex_view(
+        (q.get("file") or [""])[0], query_int(q, "line"), (q.get("mode") or [""])[0] or None),
     ("POST", "/api/latex/compile"): lambda app, body, q: app.latex.trigger(body.get("main"), body.get("mode")),
     ("POST", "/api/ask"): lambda app, body, q: app.ask(body),
     ("POST", "/api/thread"): lambda app, body, q: app.update_thread(body),

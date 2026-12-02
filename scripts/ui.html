@@ -288,6 +288,15 @@ body.pdf-open #pdf-pane { display: flex; }
 .pdf-pnum { position: absolute; right: 8px; bottom: 6px; padding: 1px 6px; border-radius: 999px; background: rgba(0, 0, 0, .55); color: #fff; font: 11px var(--mono); pointer-events: none; opacity: .75; }
 .pdf-pin { position: absolute; width: 18px; height: 18px; margin: -9px 0 0 -9px; border-radius: 50%; border: 2px solid var(--accent); background: rgba(9, 105, 218, .22); pointer-events: none; animation: pdfpin .85s ease-out forwards; }
 @keyframes pdfpin { 0% { transform: scale(.4); opacity: 1; } 70% { transform: scale(1.6); opacity: .7; } 100% { transform: scale(2.1); opacity: 0; } }
+.pdf-sync-hl { position: absolute; pointer-events: none; border-radius: 2px; background: rgba(255, 198, 0, .38); box-shadow: 0 0 0 1px rgba(214, 150, 0, .75); animation: pdfsync 3s ease-out forwards; }
+@keyframes pdfsync { 0%, 55% { opacity: 1; } 100% { opacity: 0; } }
+/* the arrow on the hovered line of a .tex file: show that line in the PDF */
+td.code.has-sync { position: relative; }
+.sync-arrow { display: none; position: absolute; top: 0; right: 3px; z-index: 2; width: 24px; height: 18px; padding: 0; border: 1px solid var(--accent); border-radius: 999px; background: var(--bg); color: var(--accent); font: 600 12px/16px var(--sans); cursor: pointer; user-select: none; box-shadow: 0 1px 3px rgba(0, 0, 0, .18); }
+.sync-arrow::before { content: '→'; }
+.sync-arrow:hover { background: var(--accent); color: var(--accent-fg); }
+body.pdf-open tr.r:hover > td.code > .sync-arrow { display: block; }
+tr.r.editing .sync-arrow { display: none !important; }
 .pdf-zoom { display: inline-flex; align-items: center; gap: 2px; font: 11.5px var(--mono); color: var(--fg-2); }
 .pdf-empty { padding: 28px 20px; color: var(--fg-2); font-size: 13px; overflow: auto; }
 .pdf-err { margin-top: 10px; padding: 10px 12px; border-radius: 6px; background: var(--bad-soft); border: 1px solid var(--bad); color: var(--fg); font: 12px/1.5 var(--mono); white-space: pre-wrap; max-height: 45vh; overflow: auto; }
@@ -599,6 +608,9 @@ const I18N = {
     'pdf.showingPrev': '本次编译失败，下面仍是上次成功的 PDF：',
     'pdf.mainTip': '选择主 .tex 文件',
     'pdf.syncHint': '📍 点击 PDF 里任意文字，左侧自动跳到对应 .tex 行',
+    'pdf.syncHintBoth': '📍 点 PDF 里的文字，左边跳到对应的 .tex 行；把鼠标放在左边 .tex 的某一行上点 →，PDF 跳到这一行',
+    'pdf.toPdfTip': '在 PDF 里找到这一行',
+    'pdf.toPdfNone': '这一行在 PDF 里没有对应的位置（比如导言区、注释或空行）',
     'pdf.syncJump': (f, l, extra) => `📍 ${f}:L${l}${extra ? '（' + extra + '）' : ''}`,
     'pdf.syncOutside': '未改动文件',
     'pdf.syncUnchanged': '未改动段落',
@@ -886,6 +898,9 @@ const I18N = {
     'pdf.showingPrev': 'Latest compile failed; still showing previous PDF:',
     'pdf.mainTip': 'Select main .tex file',
     'pdf.syncHint': '📍 Click any text in the PDF to jump to its .tex source line',
+    'pdf.syncHintBoth': '📍 Click text in the PDF to jump to its .tex line; hover a .tex line on the left and click → to find it in the PDF',
+    'pdf.toPdfTip': 'Find this line in the PDF',
+    'pdf.toPdfNone': 'This line has no place in the PDF (the preamble, a comment or a blank line)',
     'pdf.syncJump': (f, l, extra) => `📍 ${f}:L${l}${extra ? ' (' + extra + ')' : ''}`,
     'pdf.syncOutside': 'unchanged file',
     'pdf.syncUnchanged': 'unchanged section',
@@ -2043,7 +2058,7 @@ async function loadPdfJs(url, lx, body) {
   let pagesEl = body.querySelector('#pdf-pages');
   const prevScroll = pagesEl ? pagesEl.scrollTop : 0;
   if (!pagesEl) {
-    body.innerHTML = `${lx.canSynctex ? `<div class="pdf-hint">${esc(T('pdf.syncHint'))}</div>` : ''}<div id="pdf-pages"><div class="pdf-empty"><span class="spin"></span></div></div>`;
+    body.innerHTML = `${lx.canSynctex ? `<div class="pdf-hint">${esc(T(lx.canSyncView ? 'pdf.syncHintBoth' : 'pdf.syncHint'))}</div>` : ''}<div id="pdf-pages"><div class="pdf-empty"><span class="spin"></span></div></div>`;
     pagesEl = body.querySelector('#pdf-pages');
   }
   ensurePdfNotice(body, lx, body.firstChild);
@@ -2246,7 +2261,9 @@ async function jumpFromPdf(path, line) {
   if (!f.rowEls) { buildRows(f); paintFile(f); placeExtras(path); }
   const el = f.rowEls[r.i];
   if (el) {
-    el.scrollIntoView({block: 'center', behavior: 'smooth'});
+    // No smooth scrolling: it aims at where the row was when it started, and rows painted or
+    // expanded on the way move it.
+    el.scrollIntoView({block: 'center'});
     flash(el);
     const extra = wasOutside ? T('pdf.syncOutside') : (wasGap ? T('pdf.syncUnchanged') : '');
     toast(T('pdf.syncJump', path, r.n || line, extra), 'ok');
@@ -2269,6 +2286,65 @@ async function handlePdfPageClick(pageEl, clientX, clientY) {
   const mode = (S.latex && S.latex.mode) || 'current';
   const res = await api('GET', `api/latex/synctex?page=${page}&x=${xPt.toFixed(2)}&y=${yPt.toFixed(2)}&mode=${encodeURIComponent(mode)}`);
   await jumpFromPdf(res.file, res.line);
+}
+// The other way, like Overleaf's arrow: hover a line of a .tex file, click → and the PDF scrolls to
+// where that line is typeset and lights it up. One arrow, moved to whichever row the mouse is on.
+let syncArrow = null;
+function canSyncToPdf() {
+  return !!(S.pdfOpen && S.latex && S.latex.canSyncView && $('#pdf-pages .pdf-page'));
+}
+function placeSyncArrow(tr) {
+  const td = tr.querySelector('td.code');
+  if (!td) return;
+  if (!syncArrow) {
+    syncArrow = document.createElement('button');
+    syncArrow.className = 'sync-arrow';
+    syncArrow.dataset.act = 'sync-to-pdf';
+  }
+  syncArrow.title = T('pdf.toPdfTip');
+  if (syncArrow.parentNode === td) return;
+  if (syncArrow.parentNode) syncArrow.parentNode.classList.remove('has-sync');
+  td.classList.add('has-sync');
+  td.appendChild(syncArrow);
+}
+function newLineNear(f, i) {
+  // a deleted row has no line in the new file: take the closest row that has one, looking down first
+  for (let k = i; k < f.rows.length; k++) if (f.rows[k].n != null) return f.rows[k].n;
+  for (let k = i - 1; k >= 0; k--) if (f.rows[k].n != null) return f.rows[k].n;
+  return null;
+}
+async function syncToPdf(path, i) {
+  const f = S.byPath[path];
+  const line = f && newLineNear(f, i);
+  if (!line || !canSyncToPdf()) return;
+  const mode = S.latex.mode || 'current';
+  const res = await api('GET', `api/latex/synctex-view?file=${encodeURIComponent(path)}&line=${line}&mode=${encodeURIComponent(mode)}`);
+  if (!res.boxes.length) { toast(T('pdf.toPdfNone')); return; }
+  showPdfBoxes(res.boxes);
+}
+function showPdfBoxes(boxes) {
+  const pagesEl = $('#pdf-pages');
+  if (!pagesEl) return;
+  $$('.pdf-sync-hl', pagesEl).forEach(el => el.remove());
+  const made = [];
+  for (const b of boxes) {
+    const pageEl = pagesEl.querySelector(`.pdf-page[data-page="${b.page}"]`);
+    if (!pageEl) continue;
+    const wpt = +pageEl.dataset.wpt, hpt = +pageEl.dataset.hpt;
+    const hl = document.createElement('span');
+    hl.className = 'pdf-sync-hl';
+    // a box ends at the text's baseline; reach a little lower for descenders
+    hl.style.left = `${(b.x - 1) / wpt * 100}%`;
+    hl.style.top = `${(b.y - 1) / hpt * 100}%`;
+    hl.style.width = `${(b.w + 2) / wpt * 100}%`;
+    hl.style.height = `${(b.h + 4) / hpt * 100}%`;
+    pageEl.appendChild(hl);
+    made.push(hl);
+  }
+  if (!made.length) return;
+  const top = made[0].getBoundingClientRect().top - pagesEl.getBoundingClientRect().top;
+  pagesEl.scrollTop += top - pagesEl.clientHeight / 3;
+  setTimeout(() => made.forEach(el => el.remove()), 3200);
 }
 window.addEventListener('pdfjs-ready', () => {
   if (S.pdfOpen && S.latex && S.latex.hasPdf) {
@@ -3033,6 +3109,7 @@ const ACTIONS = {
   'pdf-zoom-reset': () => { S.pdfZoom = 1; rerenderPdfZoom(); },
   'toggle-tex-prose': el => toggleTexProse(fileOf(el).path),
   'toggle-full-inline': el => toggleFullInline(fileOf(el).path),
+  'sync-to-pdf': el => syncToPdf(fileOf(el).path, +el.closest('tr.r').dataset.i),
   'goto-file': el => gotoFile(el.dataset.path),
   'fold': el => { const sec = el.closest('section.file'); setFold(sec.dataset.path, !sec.classList.contains('folded')); },
   'overview': () => overview(),
@@ -3181,6 +3258,11 @@ $('#files').addEventListener('mouseover', e => {
   if (!dragging) return;
   const ln = e.target.closest('td.ln[data-i]');
   if (ln && ln.closest('section.file').dataset.path === dragging) selectRow(dragging, +ln.dataset.i, true);
+});
+$('#files').addEventListener('mouseover', e => {
+  const tr = e.target.closest('tr.r');
+  if (!tr || dragging) return;
+  if (/\.tex$/i.test(tr.closest('section.file').dataset.path) && canSyncToPdf()) placeSyncArrow(tr);
 });
 document.addEventListener('mouseup', () => { dragging = null; });
 $('#modal').addEventListener('mousedown', e => { if (e.target.id === 'modal' && !e.currentTarget.dataset.sticky) closeModal(); });
