@@ -711,6 +711,7 @@ const I18N = {
     'toast.saved': '已保存',
     'toast.editSaved': '已写回文件并刷新 diff',
     'toast.editNoChange': '内容没有变化',
+    'toast.pasteBack': '粘贴时光标不在输入框里，已放回你刚才写的那个框',
     'vf.new': '新版本',
     'vf.old': '旧版本',
     'vf.changedHint': '高亮的是改动过的行',
@@ -1001,6 +1002,7 @@ const I18N = {
     'toast.saved': 'Saved',
     'toast.editSaved': 'Saved to disk and refreshed diff',
     'toast.editNoChange': 'No changes made',
+    'toast.pasteBack': 'The cursor had left the text box, so the paste went into the box you were writing in',
     'vf.new': 'new version',
     'vf.old': 'old version',
     'vf.changedHint': 'Highlighted lines were changed',
@@ -2364,10 +2366,26 @@ async function showLatexLog() {
 }
 
 // ---------------------------------------------------------------- threads, walkthroughs and the selection bar
+// Taking a text box out of the page, even to put it straight back, drops its focus and caret. Code that
+// moves rows or threads around calls rememberCaret() first and restoreCaret() after, so a refresh in the
+// background doesn't pull the caret out from under someone typing, or a voice-typing app about to paste.
+const TEXT_FIELDS = 'textarea, input:not([type]), input[type=text], input[type=search], input[type=url], input[type=tel], input[type=password]';
+const isTextField = el => !!el && el.nodeType === 1 && (el.matches(TEXT_FIELDS) || el.isContentEditable) && !el.disabled && !el.readOnly;
+function rememberCaret() {
+  const box = document.activeElement;
+  if (!isTextField(box) || box.selectionStart == null) return null;  // no box in use (or a contenteditable)
+  return {box, start: box.selectionStart, end: box.selectionEnd, dir: box.selectionDirection};
+}
+function restoreCaret(caret) {
+  if (!caret || !caret.box.isConnected || document.activeElement === caret.box) return;
+  caret.box.focus({preventScroll: true});
+  caret.box.setSelectionRange(caret.start, caret.end, caret.dir);
+}
 function placeExtras(path) {
   if (path == null || !S.byPath[path]) return placeGlobalThreads();
   const f = S.byPath[path], sec = fileSec(path);
   if (!sec) return;
+  const caret = rememberCaret();  // the rows below come out and go back in
   const holder = sec.querySelector('.file-threads');
   $$('tr.thread-row, tr.anno-row, tr.anno-head', sec).forEach(tr => tr.remove());
   $$(':scope > .thread', holder).forEach(el => el.remove());
@@ -2391,6 +2409,7 @@ function placeExtras(path) {
     }
   }
   if (S.sel && S.sel.path === path) placeActbar();
+  restoreCaret(caret);
 }
 function insertAfterRow(f, i, tr) {
   let ref = f.rowEls[i];
@@ -2401,8 +2420,10 @@ function placeGlobalThreads() {
   const box = $('#global-threads');
   if (!box) return;
   const list = Object.values(S.threads).filter(t => isGlobal(t) && !floating(t)).sort((a, b) => (b.overview - a.overview) || byId(a, b));
+  const caret = rememberCaret();
   box.innerHTML = '';
   for (const t of list) box.appendChild(threadEl(t));
+  restoreCaret(caret);
 }
 function threadEl(t) {
   let el = S.threadEls[t.id];
@@ -2540,9 +2561,16 @@ function selectRow(path, i, extend) {
     S.sel = {path, anchor: i, a: i, b: i};
   }
   if (S.sel.b - S.sel.a >= 400) S.sel.b = S.sel.a + 399;
-  S.composer = null;
+  if (!composerHasWords()) S.composer = null;  // a comment being written stays, and moves to the new lines
   paintSelection();
   placeActbar();
+}
+// Whether the comment box under the selection has something typed in it. (A code edit never moves: it
+// belongs to the lines it was opened on.)
+function composerHasWords() {
+  if (!S.composer || S.composer.mode === 'edit' || !S.actbar) return false;
+  const ta = S.actbar.querySelector('textarea');
+  return !!(ta && ta.value.trim());
 }
 function paintSelection() {
   $$('tr.r.sel').forEach(tr => tr.classList.remove('sel'));
@@ -2575,12 +2603,16 @@ function placeActbar() {
         if (S.composer.mode === 'edit') ta.value = S.composer.text || '';
         setTimeout(() => ta.focus(), 0);
       }
+    } else if (S.composer.mode === 'ask') {  // kept while other lines were selected: name the lines it's about now
+      td.querySelector('.cmp-title').textContent = T('cmp.askTitle', rangeLabel(f, S.sel.a, S.sel.b));
     }
   } else {
     td.innerHTML = actbarHTML(f);
     td.dataset.mode = '';
   }
+  const caret = rememberCaret();
   f.rowEls[S.sel.b].after(S.actbar);
+  restoreCaret(caret);
 }
 function actbarHTML(f) {
   const ai = S.ai.available;
@@ -3380,6 +3412,43 @@ document.addEventListener('keydown', e => {
   else if (S.sel && e.key === 'f') run(() => openComposer('change'));
   else if (S.sel && e.key === 'a' && S.ai.available) run(() => annotateRange(S.sel.path, S.sel.a, S.sel.b));
 });
+
+// ---------------------------------------------------------------- a paste that lands outside any text box
+// Voice-typing apps (Typeless, Wispr Flow, …) don't type: a few seconds after you stop talking they put
+// the words on the clipboard and press ⌘V for you. If the caret has left the box by then (a click on the
+// PDF or the code while talking), the browser pastes into nothing. Such a paste goes into the comment
+// box last written in, while that box is still open.
+const COMMENT_BOXES = '.composer textarea:not(.code-editor), .th-compose textarea, .ask-global textarea, .lk-input, #overall';
+const PASTE_BACK_MS = 3 * 60 * 1000;  // more than a long dictation and the wait for its words
+let lastBox = null;  // {el, left}: the comment box last written in, and when the caret left it (0: still there)
+document.addEventListener('focusin', e => {
+  if (e.target.matches && e.target.matches(COMMENT_BOXES)) lastBox = {el: e.target, left: 0};
+});
+document.addEventListener('focusout', e => {
+  if (lastBox && e.target === lastBox.el) lastBox.left = Date.now();
+});
+document.addEventListener('paste', e => {
+  if (isTextField(e.target) || isTextField(document.activeElement)) return;  // the browser puts it there
+  const box = pasteBackBox(), text = e.clipboardData ? e.clipboardData.getData('text/plain') : '';
+  if (!box || !text) return;
+  e.preventDefault();
+  box.focus({preventScroll: true});
+  box.scrollIntoView({block: 'nearest'});
+  // insertText goes in at the caret like a paste would: ⌘Z undoes it and the box hears an input event
+  if (!document.execCommand('insertText', false, text)) {
+    box.setRangeText(text, box.selectionStart, box.selectionEnd, 'end');
+    box.dispatchEvent(new Event('input', {bubbles: true}));
+  }
+  toast(T('toast.pasteBack'), 'ok');
+});
+function pasteBackBox() {
+  const box = lastBox && lastBox.el;
+  if (!box || !box.isConnected || !box.getClientRects().length || box.disabled || box.readOnly) return null;  // closed or hidden since
+  if (lastBox.left && Date.now() - lastBox.left > PASTE_BACK_MS) return null;
+  if (!$('#modal').hidden && !$('#modal').contains(box)) return null;  // it's behind the open dialog
+  return box;
+}
+
 let scrollQueued = false;
 window.addEventListener('scroll', () => {
   if (scrollQueued) return;
