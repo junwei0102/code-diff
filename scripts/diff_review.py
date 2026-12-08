@@ -19,7 +19,9 @@ if sys.version_info < (3, 7):
 
 import argparse
 import collections
+import concurrent.futures
 import difflib
+import filecmp
 import fnmatch
 import getpass
 import glob
@@ -61,6 +63,7 @@ COOKIE = "dr_token"
 MAX_UNTRACKED_FILES = 200       # untracked files beyond this are listed as skipped
 MAX_UNTRACKED_DIR_FILES = 50    # an untracked directory with more files is not expanded
 MAX_TEXT_BYTES = 1 << 20        # untracked files larger than this are shown without content
+FOLDER_JUNK_DIRS = (".git", "__pycache__")  # never part of a folder-to-folder comparison
 FILE_DIFF_BUDGET = 60000        # characters of one file's diff in an explainer prompt
 WHOLE_DIFF_BUDGET = 120000      # characters of the whole diff in an overview prompt
 MAX_ANCHOR_LINES = 400
@@ -138,7 +141,8 @@ NOT_A_REPO = """%s is not inside a git repository.
 diff-review shows a git work tree against a base revision. Either
   - run it inside a git repo (tip: commit a baseline before the agent starts editing,
     so its changes show up as a diff), or
-  - pass --patch FILE with a unified diff (for example from `diff -ruN old/ new/`)."""
+  - pass --against OLD_FOLDER to compare this folder with an older copy of it, or
+  - pass --patch FILE with a unified diff."""
 
 DENIED_PAGE = """<!doctype html><meta charset="utf-8"><title>diff-review</title>
 <body style="font:15px/1.6 system-ui,sans-serif;max-width:560px;margin:15vh auto;padding:0 16px">
@@ -195,6 +199,17 @@ def pid_alive(pid):
     except (OSError, ValueError, TypeError):
         return False
     return True
+
+
+def kill_tree(proc):
+    """Kill a child that was started with start_new_session=True, and everything it started.
+
+    Such a child leads its own process group, so one signal to the group reaches latexmk
+    together with the pdflatex / bibtex it launched."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:  # the whole group has already exited
+        pass
 
 
 def one_line(text, limit):
@@ -504,27 +519,43 @@ def count_files(top, limit):
 # ----------------------------------------------------------------------------- the repository
 
 class Repo:
-    """Where the diff comes from: a git work tree (the default) or a patch file."""
+    """Where the diff comes from: a git work tree (the default), a patch file, or two plain folders."""
 
-    def __init__(self, path=None, base=None, patch=None, untracked=True, excludes=()):
+    def __init__(self, path=None, base=None, patch=None, untracked=True, excludes=(), against=None):
         start = os.path.abspath(os.path.expanduser(path or "."))
         if os.path.isfile(start):
             start = os.path.dirname(start)
         self.patch = os.path.abspath(os.path.expanduser(patch)) if patch else None
+        self.against = os.path.abspath(os.path.expanduser(against)) if against else None
         self.root, self.git_dir = start, None
-        try:
-            self.root = git(["rev-parse", "--show-toplevel"], start).strip()
-            self.git_dir = git(["rev-parse", "--absolute-git-dir"], start).strip()
-        except (RuntimeError, OSError):
-            if not self.patch:
-                raise SystemExit(NOT_A_REPO % start)
+        if self.against:  # two plain folders: `start` is the new copy as it is, git plays no part
+            self.check_folders(base)
+        else:
+            try:
+                self.root = git(["rev-parse", "--show-toplevel"], start).strip()
+                self.git_dir = git(["rev-parse", "--absolute-git-dir"], start).strip()
+            except (RuntimeError, OSError):
+                if not self.patch:
+                    raise SystemExit(NOT_A_REPO % start)
         self.name = os.path.basename(self.root.rstrip(os.sep)) or self.root
         self.untracked = untracked
         self.excludes = [e for e in excludes or () if e]
         self.set_base(base)
 
+    def check_folders(self, base):
+        if self.patch or base:
+            raise SystemExit("--against compares two folders; it cannot be combined with --patch or --base.")
+        for folder in (self.against, self.root):
+            if not os.path.isdir(folder):
+                raise SystemExit("%s is not a folder (--against compares --repo with an older copy of it)." % folder)
+        if os.path.realpath(self.against) == os.path.realpath(self.root):
+            raise SystemExit("--repo and --against are the same folder: %s" % self.root)
+
     def key(self):
-        ident = self.patch or self.git_dir
+        if self.against:  # the pair: the same folder compared with another old copy is another review
+            ident = "%s\n%s" % (self.against, self.root)
+        else:
+            ident = self.patch or self.git_dir
         slug = re.sub(r"[^A-Za-z0-9_.-]", "_", self.name)[:20]
         return "%s-%s" % (slug, hashlib.sha1(ident.encode("utf-8")).hexdigest()[:10])
 
@@ -542,7 +573,7 @@ class Repo:
 
     def describe(self):
         d = {"name": self.name, "root": self.root, "host": socket.gethostname(), "patch": self.patch,
-             "isGit": bool(self.git_dir), "base": self.base or "HEAD", "range": self.range,
+             "against": self.against, "isGit": bool(self.git_dir), "base": self.base or "HEAD", "range": self.range,
              "editable": not bool(self.patch) and not self.range,
              "emptyBase": self.base_ref == EMPTY_TREE, "branch": None, "baseSha": None}
         if self.git_dir and not self.patch:
@@ -553,12 +584,14 @@ class Repo:
 
     def load(self):
         """The current diff as (files, skipped)."""
-        if self.patch:
+        skipped = []
+        if self.against:
+            files = self.folder_diff(skipped)
+        elif self.patch:
             files = parse_patch(read_text(self.patch))
         else:
             files = parse_patch(git(["diff", "--no-color", "--no-ext-diff", "-M", "--src-prefix=a/",
                                      "--dst-prefix=b/", self.base_ref, "--"], self.root))
-        skipped = []
         if self.git_dir and not self.patch and not self.range and self.untracked:
             paths, skipped = self.untracked_paths()
             files.extend(self.untracked_file(p) for p in paths)
@@ -596,9 +629,15 @@ class Repo:
         return paths, skipped
 
     def untracked_file(self, rel):
+        f = self.one_sided_file(rel, os.path.join(self.root, rel), "+")
+        f["untracked"] = True
+        return f
+
+    @staticmethod
+    def one_sided_file(rel, full, sign):
+        """A file that exists on one side only, as a diff: every line added (sign "+") or removed ("-")."""
         f = new_file(rel)
-        f["status"], f["untracked"] = "A", True
-        full = os.path.join(self.root, rel)
+        f["status"] = "A" if sign == "+" else "D"
         try:
             if os.path.islink(full):
                 data = os.readlink(full).encode("utf-8")
@@ -620,13 +659,92 @@ class Repo:
         lines = text.split("\n")
         if text.endswith("\n"):
             lines.pop()
-        rows = [["+", None, i + 1, line] for i, line in enumerate(lines)]
+        if sign == "+":
+            rows = [["+", None, i + 1, line] for i, line in enumerate(lines)]
+            hunk = {"header": "@@ -0,0 +1,%d @@" % len(rows), "oldStart": 0, "oldLen": 0, "newStart": 1, "newLen": len(rows)}
+            f["additions"] = len(rows)
+        else:
+            rows = [["-", i + 1, None, line] for i, line in enumerate(lines)]
+            hunk = {"header": "@@ -1,%d +0,0 @@" % len(rows), "oldStart": 1, "oldLen": len(rows), "newStart": 0, "newLen": 0}
+            f["deletions"] = len(rows)
         if rows and not text.endswith("\n"):
             rows[-1].append(1)
         if rows:
-            f["hunks"] = [{"header": "@@ -0,0 +1,%d @@" % len(rows), "oldStart": 0, "oldLen": 0,
-                           "newStart": 1, "newLen": len(rows), "rows": rows}]
-        f["additions"] = len(rows)
+            f["hunks"] = [dict(hunk, rows=rows)]
+        return f
+
+    # -- two plain folders (--against): old copy = self.against, new copy = self.root
+
+    def folder_diff(self, skipped):
+        """What differs between the two folders, as diff files. Entries left out go to `skipped`.
+
+        Python finds which files differ. git then diffs each pair that changed, so the hunks look
+        the same as in a git review; files that exist on one side only need no git."""
+        old_files = set(self.folder_files(self.against, self.root, "old", skipped))
+        new_files = set(self.folder_files(self.root, self.against, "new", skipped))
+        in_both = sorted(old_files & new_files)
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:  # mostly waiting: on the file system, on git
+            unchanged = pool.map(self.same_in_both, in_both)
+            changed = [rel for rel, same in zip(in_both, unchanged) if not same]
+            files = list(pool.map(self.changed_file, changed))
+        files += [self.one_sided_file(rel, os.path.join(self.root, rel), "+") for rel in sorted(new_files - old_files)]
+        files += [self.one_sided_file(rel, os.path.join(self.against, rel), "-") for rel in sorted(old_files - new_files)]
+        return files
+
+    def folder_files(self, top, other, side, skipped):
+        """Relative paths of the files under `top` that take part in the comparison.
+
+        Left out: junk (.git, __pycache__, *.pyc), --exclude'd folders, the other copy when it sits
+        inside this one, and big folders that the other copy doesn't have at all."""
+        found = []
+        for here, dirs, names in os.walk(top):
+            prefix = "" if here == top else os.path.relpath(here, top).replace(os.sep, "/") + "/"
+            for name in list(dirs):
+                rel, full = prefix + name + "/", os.path.join(here, name)
+                if name in FOLDER_JUNK_DIRS or full == other:
+                    dirs.remove(name)
+                elif any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(name, g) for g in self.excludes):
+                    dirs.remove(name)
+                    if not any(s["path"] == rel for s in skipped):  # the same folder may exist on both sides
+                        skipped.append({"path": rel, "code": "excluded"})
+                elif not os.path.isdir(os.path.join(other, rel)) and \
+                        count_files(full, MAX_UNTRACKED_DIR_FILES + 1) > MAX_UNTRACKED_DIR_FILES:
+                    dirs.remove(name)
+                    skipped.append({"path": rel, "code": "big-dir", "n": MAX_UNTRACKED_DIR_FILES, "side": side})
+            found += [prefix + name for name in names if not name.endswith(".pyc")]
+        return found
+
+    def same_in_both(self, rel):
+        old, new = os.path.join(self.against, rel), os.path.join(self.root, rel)
+        if os.path.islink(old) or os.path.islink(new):
+            return os.path.islink(old) and os.path.islink(new) and os.readlink(old) == os.readlink(new)
+        try:
+            # Compare the bytes, so that no change is ever missed. The exception: files too big to be
+            # shown anyway count as equal when size and modification time match, without reading them.
+            return filecmp.cmp(old, new, shallow=os.path.getsize(new) > MAX_TEXT_BYTES)
+        except OSError:
+            return False
+
+    def changed_file(self, rel):
+        """The diff of one file that exists in both folders with different content."""
+        old, new = os.path.join(self.against, rel), os.path.join(self.root, rel)
+        f = new_file(rel)
+        try:
+            size = max(os.lstat(old).st_size, os.lstat(new).st_size)
+        except OSError as e:
+            f["skipped"] = {"code": "unreadable", "detail": str(e.strerror or e)}
+            return f
+        if size > MAX_TEXT_BYTES:  # git would read both files into memory whole
+            f["skipped"] = {"code": "too-large", "mb": round(size / 1048576.0, 1)}
+            return f
+        # exit status 1 only says "they differ"; a real failure leaves no diff and shows as unreadable below
+        parsed = parse_patch(git(["diff", "--no-index", "--no-color", "--no-ext-diff", "--src-prefix=a/",
+                                  "--dst-prefix=b/", "--", old, new], self.root, check=False))
+        if not parsed:
+            f["skipped"] = {"code": "unreadable", "detail": "git diff --no-index gave no diff"}
+            return f
+        f = parsed[0]
+        f["path"], f["oldPath"], f["status"] = rel, None, "M"  # git names both sides by their full paths
         return f
 
 
@@ -2354,7 +2472,7 @@ class LatexCompiler:
 class App:
     def __init__(self, opts):
         self.opts = opts
-        self.repo = Repo(opts.repo, opts.base, opts.patch, not opts.no_untracked, opts.exclude)
+        self.repo = Repo(opts.repo, opts.base, opts.patch, not opts.no_untracked, opts.exclude, opts.against)
         self.key = self.repo.key()  # names this review in URLs: /r/<key>/
         self.state_dir = state_dir(self.repo)
         self.reviews_dir = private_dir(os.path.join(self.state_dir, "reviews"))
@@ -2896,6 +3014,8 @@ class App:
         lines = ["Repository: %s (%s)" % (repo.name, repo.root)]
         if repo.patch:
             lines.append("Diff source: patch file %s" % repo.patch)
+        elif repo.against:
+            lines.append("Diff: this folder compared with an older copy of it, %s (no git involved)" % repo.against)
         elif repo.range:
             lines.append("Diff: commits %s" % repo.base_ref)
         else:
@@ -3055,9 +3175,9 @@ class App:
         unreviewed = [f["path"] for f in self.files if f["path"] not in verdicts and f["path"] not in discussed]
         repo, stats = self.repo, self.stats()
         md = ["# Diff review · round %d · %s" % (rnd, VERDICTS[verdict]), "",
-              "- repo: `%s` · base: `%s` · %d files (+%d −%d) · %s" % (
-                  repo.root, repo.base or "HEAD", stats["files"], stats["additions"], stats["deletions"],
-                  time.strftime("%Y-%m-%d %H:%M"))]
+              "- repo: `%s` · %s · %d files (+%d −%d) · %s" % (
+                  repo.root, "compared with folder: `%s`" % repo.against if repo.against else "base: `%s`" % (repo.base or "HEAD"),
+                  stats["files"], stats["additions"], stats["deletions"], time.strftime("%Y-%m-%d %H:%M"))]
         if comment:
             md += ["", "## Overall comment（整体意见）", ""] + [("> " + l) if l else ">" for l in comment.splitlines()]
         if changes:
@@ -3151,7 +3271,7 @@ class App:
 
     def respond_hint(self, verdict, has_edits=False):
         repo = self.repo
-        target = " --repo %s" % shlex.quote(repo.root) + (" --patch %s" % shlex.quote(repo.patch) if repo.patch else "")
+        target = " " + target_options(repo)
         cmd = "python3 %s" % shlex.quote(SCRIPT)
         if verdict == "approve":
             if has_edits:
@@ -3694,10 +3814,19 @@ def page_url(info):
     return "http://%s:%d%s?token=%s" % (host, info["port"], path, load_token())
 
 
+def target_options(repo):
+    """The options that pick this review again in wait / result / status / stop, ready to paste."""
+    args = ["--repo", repo.root]
+    if repo.patch:
+        args += ["--patch", repo.patch]
+    if repo.against:
+        args += ["--against", repo.against]
+    return " ".join(shlex.quote(a) for a in args)
+
+
 def wait_command(repo):
     """The command that blocks until this review is submitted, ready to paste."""
-    args = ["python3", SCRIPT, "wait", "--repo", repo.root] + (["--patch", repo.patch] if repo.patch else [])
-    return " ".join(shlex.quote(a) for a in args)
+    return "python3 %s wait %s" % (shlex.quote(SCRIPT), target_options(repo))
 
 
 def print_banner(info, ping, repo, refreshed=False, result=None):
@@ -3717,15 +3846,16 @@ def print_banner(info, ping, repo, refreshed=False, result=None):
     else:
         node = info.get("node") or info["host"]
         kind = "Unix socket，只有你本人能连" if info["mode"] == "unix" else "TCP 端口 %d" % info["port"]
-        print("   服务跑在 %s 上（%s）。" % (node, kind))
+        # The command and the link come first: some agent harnesses hand over only the first lines of the output.
+        print("   在【你自己电脑】的终端里跑一次（它已经在跑就跳过）：")
+        print("     " + forward_command(info))
+        print("   然后打开： " + page_url(info))
+        print("   服务跑在 %s 上（%s）。%s 上所有的 review、之后的每一轮都走上面这条转发。" % (node, kind, node))
         print("   集群的登录地址后面常常有好几个登录节点，新开的 SSH 连接不一定落在 %s 上，所以转发要直接连到这台机器%s。"
               % (node, "" if info.get("nodeAddress") else "（它没有能从外面直接连的地址，所以经登录地址跳过去）"))
-        print("   在【你自己电脑】的终端里跑一次（%s 上所有的 review、之后的每一轮都走这条转发；它已经在跑就跳过）：" % node)
-        print("     " + forward_command(info))
         if not info.get("nodeAddress") and not info.get("loginAddress"):
             print("   （<登录地址> 换成你平时 ssh 登录这里用的名字，或者在这台机器上设好 DIFF_REVIEW_SSH_HOST。）")
         print("   第一次可能要过一次二次验证（MFA）、确认一次主机指纹。")
-        print("   然后打开： " + page_url(info))
         print("   打不开的话：")
         print("     · 端口被占用（ssh 报 Address already in use，或者页面连到了旧的节点）：先关掉旧的转发，再重跑上面那条命令：")
         print("         pkill -f -- \"-L %d:\"" % info["port"])
@@ -3744,7 +3874,7 @@ def print_banner(info, ping, repo, refreshed=False, result=None):
 
 
 def resolve_paths(opts):
-    for name in ("notes", "replies", "patch"):
+    for name in ("notes", "replies", "patch", "against"):
         value = getattr(opts, name, None)
         if value:
             setattr(opts, name, os.path.abspath(os.path.expanduser(value)))
@@ -3753,7 +3883,7 @@ def resolve_paths(opts):
 def serve_args(opts, repo):
     args = ["--repo", repo.root]
     backend = opts.backend or detect_caller_backend()
-    for flag, value in (("--patch", opts.patch), ("--base", opts.base), ("--notes", opts.notes),
+    for flag, value in (("--patch", opts.patch), ("--against", opts.against), ("--base", opts.base), ("--notes", opts.notes),
                         ("--replies", opts.replies), ("--listen", opts.listen), ("--port", opts.port),
                         ("--host", opts.host), ("--model", opts.model), ("--backend", backend),
                         ("--claude", opts.claude), ("--agy", opts.agy), ("--idle-hours", opts.idle_hours)):
@@ -3770,7 +3900,7 @@ def serve_args(opts, repo):
 
 def cmd_start(opts):
     resolve_paths(opts)
-    repo = Repo(opts.repo, opts.base, opts.patch, not opts.no_untracked, opts.exclude)
+    repo = Repo(opts.repo, opts.base, opts.patch, not opts.no_untracked, opts.exclude, opts.against)
     sdir = state_dir(repo)
     info = live_server(sdir)
     if info:
@@ -3817,7 +3947,7 @@ def review_path(sdir, rnd):
 
 
 def cmd_wait(opts):
-    repo = Repo(opts.repo, patch=opts.patch)
+    repo = Repo(opts.repo, patch=opts.patch, against=opts.against)
     sdir = state_dir(repo)
     info = live_server(sdir)
     if not info:
@@ -3859,7 +3989,7 @@ def cmd_wait(opts):
 
 
 def cmd_result(opts):
-    repo = Repo(opts.repo, patch=opts.patch)
+    repo = Repo(opts.repo, patch=opts.patch, against=opts.against)
     reviews = os.path.join(state_dir(repo), "reviews")
     rounds = sorted(int(m.group(1)) for m in (re.match(r"round-(\d+)\.md$", n) for n in os.listdir(reviews)) if m) \
         if os.path.isdir(reviews) else []
@@ -3875,7 +4005,7 @@ def cmd_result(opts):
 
 
 def cmd_status(opts):
-    repo = Repo(opts.repo, patch=opts.patch)
+    repo = Repo(opts.repo, patch=opts.patch, against=opts.against)
     sdir = state_dir(repo)
     info = live_server(sdir)
     if not info:
@@ -3896,7 +4026,7 @@ def cmd_status(opts):
 
 
 def cmd_stop(opts):
-    repo = Repo(opts.repo, patch=opts.patch)
+    repo = Repo(opts.repo, patch=opts.patch, against=opts.against)
     info = live_server(state_dir(repo))
     if not info:
         print("没有正在运行的 diff-review。")
@@ -3920,6 +4050,8 @@ def main(argv=None):
     def target(p):
         p.add_argument("--repo", default=".", help="any path inside the git repository (default: cwd)")
         p.add_argument("--patch", help="review a unified diff file instead of a git work tree")
+        p.add_argument("--against", metavar="OLD_FOLDER",
+                       help="no git needed: compare the folder given as --repo with this older copy of it")
 
     def server_options(p):
         p.add_argument("--base", help="revision to diff against (default HEAD); A..B reviews commits only")

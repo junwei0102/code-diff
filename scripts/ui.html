@@ -511,6 +511,7 @@ const I18N = {
     'hdr.submitted': '已提交',
     'hdr.branchTip': '分支',
     'hdr.baseTip': '对比的基准',
+    'hdr.againstTip': old => `对比的旧文件夹：${old}`,
     'hdr.round': n => `第 ${n} 轮`,
     'hdr.roundSubmitted': ' · 已提交',
     'hdr.files': n => `${n} 个文件`,
@@ -525,6 +526,7 @@ const I18N = {
     'api.unreachable': m => `连不上 diff-review 服务（${m}）`,
     'base.emptyRepo': '空仓库 → 工作区',
     'base.worktree': '工作区',
+    'base.folder': old => `旧文件夹 ${old} → 这个文件夹`,
     'lbl.old': '旧 ',
     'lbl.wholeFile': '整个文件',
     'lbl.wholeFileParen': '（整个文件）',
@@ -556,6 +558,7 @@ const I18N = {
     'intro.askAuthorTip': '写代码的 agent 下一轮回答',
     'intro.askAi': '问 AI',
     'skip.bigDir': n => `未跟踪的目录，文件太多（>${n}），没有展开；不想看就加进 .gitignore`,
+    'skip.bigDirOneSide': (n, side) => `只有${side === 'old' ? '旧' : '新'}文件夹里有的目录，文件太多（>${n}），没有展开；不想看就用 --exclude 排除`,
     'skip.tooMany': (n, ex) => `另外 ${n} 个未跟踪文件没有显示（比如 ${ex}）`,
     'skip.excluded': '被 --exclude 排除',
     'fskip.tooLarge': mb => `文件太大（${mb} MB），没有显示内容`,
@@ -802,6 +805,7 @@ const I18N = {
     'hdr.submitted': 'Submitted',
     'hdr.branchTip': 'Branch',
     'hdr.baseTip': 'Diff base',
+    'hdr.againstTip': old => `The older folder this one is compared with: ${old}`,
     'hdr.round': n => `Round ${n}`,
     'hdr.roundSubmitted': ' · submitted',
     'hdr.files': n => `${n} file${plural(n)}`,
@@ -816,6 +820,7 @@ const I18N = {
     'api.unreachable': m => `Can't reach the diff-review server (${m})`,
     'base.emptyRepo': 'empty repo → working tree',
     'base.worktree': 'working tree',
+    'base.folder': old => `older folder ${old} → this folder`,
     'lbl.old': 'old ',
     'lbl.wholeFile': 'whole file',
     'lbl.wholeFileParen': '(whole file)',
@@ -847,6 +852,7 @@ const I18N = {
     'intro.askAuthorTip': 'The agent that wrote the code answers in the next round',
     'intro.askAi': 'Ask AI',
     'skip.bigDir': n => `Untracked directory with too many files (>${n}), not expanded; add it to .gitignore to hide it`,
+    'skip.bigDirOneSide': (n, side) => `Only the ${side === 'old' ? 'older' : 'new'} folder has this directory, and it has too many files (>${n}): not expanded; hide it with --exclude`,
     'skip.tooMany': (n, ex) => `${n} more untracked files not shown (e.g. ${ex})`,
     'skip.excluded': 'excluded by --exclude',
     'fskip.tooLarge': mb => `File too large (${mb} MB), content not shown`,
@@ -1341,6 +1347,7 @@ function locate(t, f) {
 function baseLabel() {
   const r = S.repo;
   if (r.patch) return 'patch: ' + r.patch.split('/').pop();
+  if (r.against) return T('base.folder', r.against.split('/').pop());
   if (r.emptyBase) return T('base.emptyRepo');
   if (r.range) return r.base;
   return `${r.base}${r.baseSha ? ' (' + r.baseSha + ')' : ''} → ${T('base.worktree')}`;
@@ -1363,7 +1370,7 @@ function prettyModel(id) {
   return bare || (id === 'agy:' ? 'Antigravity' : id === 'claude:' ? 'Claude Code' : id);
 }
 function skipText(s) {
-  if (s.code === 'big-dir') return T('skip.bigDir', s.n);
+  if (s.code === 'big-dir') return s.side ? T('skip.bigDirOneSide', s.n, s.side) : T('skip.bigDir', s.n);
   if (s.code === 'too-many') return T('skip.tooMany', s.n, s.example);
   if (s.code === 'excluded') return T('skip.excluded');
   return s.reason || '';
@@ -1388,7 +1395,7 @@ function renderHeader() {
   const sub = (S.rounds[S.round] || {}).submitted;
   $('#meta').innerHTML = `<b class="repo">${esc(S.repo.name || '')}</b>
     ${S.repo.branch ? `<span class="chip hide-narrow" title="${esc(T('hdr.branchTip'))}">⎇ ${esc(S.repo.branch)}</span>` : ''}
-    <span class="chip hide-narrow" title="${esc(T('hdr.baseTip'))}">${esc(baseLabel())}</span>
+    <span class="chip hide-narrow" title="${esc(S.repo.against ? T('hdr.againstTip', S.repo.against) : T('hdr.baseTip'))}">${esc(baseLabel())}</span>
     <span class="chip ${sub ? 'c-done' : 'c-round'}">${esc(T('hdr.round', S.round) + (sub ? T('hdr.roundSubmitted') : ''))}</span>
     <span class="stat hide-narrow">${esc(T('hdr.files', S.stats.files || 0))} <span class="add">+${S.stats.additions || 0}</span> <span class="del">−${S.stats.deletions || 0}</span></span>`;
   const btn = $('#btn-submit');

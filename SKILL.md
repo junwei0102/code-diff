@@ -29,7 +29,8 @@ python3 <skill>/scripts/diff_review.py <start|wait|result|status|stop> --repo <�
 - 只想审某几个 commit：`--base A..B`。这种情况下不包含未提交的改动和未跟踪的文件。
 - 如果工作区里有不是你写的改动（用户自己没提交的修改），要在说明里讲清楚哪些是你的，免得用户把他自己的代码当成你的来审。
 - 生成文件、日志、checkpoint 混进来了，就用 `--exclude 'outputs/*' --exclude '*.ckpt'` 排除。超过 50 个文件的未跟踪目录会自动折叠成一行。
-- 不是 git 仓库：可以用 `--patch FILE` 审一个 unified diff；或者建议用户以后在你开始改代码之前先 `git init && git add -A && git commit -m baseline`。
+- 不是 git 仓库，但手里有改动之前的一份拷贝（比如每一轮冻结一份的 `code_r9/`、`code_r10/`）：`start --repo <新文件夹> --against <旧文件夹>`，脚本自己比较这两个文件夹，不用手工拼 patch。`.git`、`__pycache__`、`*.pyc` 不参与比较，只有一边才有的大目录（超过 50 个文件）折叠成一行，其余不想看的用 `--exclude` 排除。`wait` / `status` / `stop` 要带同样的 `--against`（`start` 输出里的命令已经带好）；新文件夹里的文件再改过以后，重新 `start` 一次就是下一轮。
+- 不是 git 仓库，也没有旧拷贝：可以用 `--patch FILE` 审一个 unified diff；或者建议用户以后在你开始改代码之前先 `git init && git add -A && git commit -m baseline`。
 
 ## 第 2 步：写作者说明（最重要）
 
@@ -60,7 +61,7 @@ python3 <skill>/scripts/diff_review.py start --repo <root> --notes <notes.md> [-
 - 命令一两秒就返回，后台留一个小服务。只要你的 `wait`（第 4 步）还在后台等着，服务就一直开着，不用加 `--idle-hours`；没有 `wait` 在等、页面上也 6 小时没人操作，它才自动退出。
 - **`start` 一返回，下一条回复就把链接发给用户，并在同一条回复里把 `wait` 放到后台**。用户这时在干等这个链接：更新任务清单、写总结、跑别的检查，都放在这之后。输出最后的「下一步」里有现成的 `wait` 命令，照抄就行。
 - 把输出里的「打开」链接原样给用户。链接里的 token 是用户自己的，可以直接给。
-- **在远程机器或集群上**（检测到 SSH 会话或 `CC_CLUSTER`），服务监听的是只有用户本人能连的 Unix socket。输出里会有一条端口转发命令，形如 `ssh -fN -L <端口>:<socket> <用户>@<节点>`：原样转给用户，请他在**自己电脑**的终端里跑一次，然后打开链接。之后每一轮、同一个节点上别的 agent 开的 review 都走这条转发（每个 review 的链接不一样，可以同时开着）。
+- **在远程机器或集群上**（检测到 SSH 会话或 `CC_CLUSTER`），服务监听的是只有用户本人能连的 Unix socket。输出一开头（✅ 那一行下面）就是一条端口转发命令，形如 `ssh -fN -L <端口>:<socket> <用户>@<节点>`，紧接着是链接：原样转给用户，请他在**自己电脑**的终端里跑一次，然后打开链接。你拿到的输出要是被截断了，只要这头四行还在，就先发给用户，不用为了补全后面的内容再跑一次 `status`。之后每一轮、同一个节点上别的 agent 开的 review 都走这条转发（每个 review 的链接不一样，可以同时开着）。
   - 这条命令直接指向服务所在的那个节点，**不要**改写成 `ssh -O forward … <集群名>` 这类连集群登录地址的形式。集群的登录地址后面通常有好几个登录节点，用户新开的连接（包括已经开着的主连接）不一定落在这个节点上，而 socket 只存在于这个节点。节点没有公网地址时，命令会经 `-J <登录地址>` 跳过去；如果命令里留着 `<登录地址>`，请用户换成他平时登录用的地址。
   - 用户总在固定节点上跑 Claude（比如 tmux 一直开在某个登录节点上），或者反复遇到连不上时，推荐 `references/remote-clusters.md` 里「固定登录节点」的 ssh config，设置一次以后就不用管了。
   - 输出里转发命令后面还有「打不开的话」几行：端口被旧转发占着时用的 `pkill -f -- "-L <端口>:"`，以及 connect failed、需要 token 时怎么办。**每次都把这几行和转发命令一起转给用户**，不要等用户说打不开才给。Claude 换了节点（比如新开了 tmux）以后，旧转发会占着同一个本地端口，用户最容易卡在这里，而你看不到他电脑上的状态。
@@ -69,7 +70,7 @@ python3 <skill>/scripts/diff_review.py start --repo <root> --notes <notes.md> [-
 
 ## 第 4 步：等用户提交
 
-**放到后台运行**（`run_in_background`），跟发链接放在同一条回复里。用户在页面上点「提交 review」后，它会打印 review 内容并退出，你会被自动唤醒。`start` 输出里「下一步」下面就是这条命令（用了 `--patch` 的话已经带上）：
+**放到后台运行**（`run_in_background`），跟发链接放在同一条回复里。用户在页面上点「提交 review」后，它会打印 review 内容并退出，你会被自动唤醒。`start` 输出里「下一步」下面就是这条命令（用了 `--patch` 或 `--against` 的话已经带上）：
 
 ```bash
 python3 <skill>/scripts/diff_review.py wait --repo <root>

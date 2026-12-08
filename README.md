@@ -113,6 +113,7 @@ python3 $S stop --repo .      # 关掉
 常用参数：
 
 - `--base <commit>`：跟哪个版本比，默认是 HEAD。
+- `--against <旧文件夹>`：不用 git，直接拿 `--repo` 指的文件夹跟它的一份旧拷贝比。之后的 `result` / `stop` 也要带上同样的 `--against`。
 - `--notes notes.md`：作者说明。
 - `--exclude 'outputs/*'`：隐藏不想看的文件。
 - `--model sonnet`：解释用的模型。
