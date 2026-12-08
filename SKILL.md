@@ -48,6 +48,7 @@ python3 <skill>/scripts/diff_review.py <start|wait|result|status|stop> --repo <�
 - `## <仓库相对路径>` 标题下的内容会挂到对应文件上，其余内容都算整体说明。
 - 写 diff 里看不出来的东西：动机、约束、考虑过但放弃的方案。不要复述 diff。
 - 要诚实：临时方案、偷懒的地方、没测到的地方、你自己也不满意的写法，都写出来。这些用户迟早会发现，你先说了，他就能把精力花在真正需要他判断的地方。
+- 篇幅跟改动相称：几行的小改动，三五句就够。用户这时在等链接，而写说明是 `start` 之前最花时间的一步。
 
 ## 第 3 步：启动
 
@@ -55,7 +56,9 @@ python3 <skill>/scripts/diff_review.py <start|wait|result|status|stop> --repo <�
 python3 <skill>/scripts/diff_review.py start --repo <root> --notes <notes.md> [--base <ref>]
 ```
 
-- 命令几秒就返回，后台留一个小服务；6 小时没人用会自动退出。
+- 直接跑 `start`，不用先 `status`、`--help` 或者去读脚本：服务已经在跑的话，`start` 会自己接上去刷新，同一个链接接着用。
+- 命令一两秒就返回，后台留一个小服务。只要你的 `wait`（第 4 步）还在后台等着，服务就一直开着，不用加 `--idle-hours`；没有 `wait` 在等、页面上也 6 小时没人操作，它才自动退出。
+- **`start` 一返回，下一条回复就把链接发给用户，并在同一条回复里把 `wait` 放到后台**。用户这时在干等这个链接：更新任务清单、写总结、跑别的检查，都放在这之后。输出最后的「下一步」里有现成的 `wait` 命令，照抄就行。
 - 把输出里的「打开」链接原样给用户。链接里的 token 是用户自己的，可以直接给。
 - **在远程机器或集群上**（检测到 SSH 会话或 `CC_CLUSTER`），服务监听的是只有用户本人能连的 Unix socket。输出里会有一条端口转发命令，形如 `ssh -fN -L <端口>:<socket> <用户>@<节点>`：原样转给用户，请他在**自己电脑**的终端里跑一次，然后打开链接。之后每一轮、同一个节点上别的 agent 开的 review 都走这条转发（每个 review 的链接不一样，可以同时开着）。
   - 这条命令直接指向服务所在的那个节点，**不要**改写成 `ssh -O forward … <集群名>` 这类连集群登录地址的形式。集群的登录地址后面通常有好几个登录节点，用户新开的连接（包括已经开着的主连接）不一定落在这个节点上，而 socket 只存在于这个节点。节点没有公网地址时，命令会经 `-J <登录地址>` 跳过去；如果命令里留着 `<登录地址>`，请用户换成他平时登录用的地址。
@@ -66,7 +69,7 @@ python3 <skill>/scripts/diff_review.py start --repo <root> --notes <notes.md> [-
 
 ## 第 4 步：等用户提交
 
-**放到后台运行**（`run_in_background`）。用户在页面上点「提交 review」后，它会打印 review 内容并退出，你会被自动唤醒：
+**放到后台运行**（`run_in_background`），跟发链接放在同一条回复里。用户在页面上点「提交 review」后，它会打印 review 内容并退出，你会被自动唤醒。`start` 输出里「下一步」下面就是这条命令（用了 `--patch` 的话已经带上）：
 
 ```bash
 python3 <skill>/scripts/diff_review.py wait --repo <root>
@@ -112,12 +115,14 @@ python3 <skill>/scripts/diff_review.py wait --repo <root>
 
 | 现象 | 处理 |
 |---|---|
+| 页面提示「还在检查 agy / claude 命令行工具」 | 服务刚起来，还在后台试这两个命令能不能用（登录节点忙的时候会慢）。不用处理：查完页面会自己刷新，AI 按钮就出来了 |
 | 页面提示「AI 解释不可用」 | 用户仍然可以把问题留给作者，或者直接打回。要恢复 AI 解释：确保本机已装并登录 `agy`（Antigravity CLI）或 `claude`（Claude Code），或重启时用 `--agy` / `--claude`（环境变量 `DIFF_REVIEW_AGY` / `DIFF_REVIEW_CLAUDE`）指定路径 |
 | `needs Python >= 3.7` | 集群上先 `module load python`。任意 3.x 都行，不用装任何包 |
 | 用户在远程打不开页面 | 端口转发没做，或者转发落到了别的登录节点。见 `references/remote-clusters.md` |
 | 想换 base，或者从头来 | 先 `stop` 再 `start`。`start --new-round` 可以强制开新一轮 |
 | `start` 说「另一个 Claude 会话正开着这个仓库的 review」 | 两个 agent 在同一个工作区里干活，改动混在一起分不开。把情况告诉用户；用户同意由你接管，才加 `--take-over` 重跑。以后建议给每个 agent 一个单独的 git worktree |
 | `wait` 说这一轮被另一个会话接管了 | 告诉用户，不要再推送这一轮 |
+| `wait` 说「diff-review 已经停了」 | 服务退出了（机器重启，或者没有 `wait` 在等的时候闲置超时）。用同一份说明再 `start` 一次，讨论记录都还在，然后把新的输出发给用户 |
 | 查看运行状态 | `status --repo <root>`：显示链接、socket、当前轮次 |
 
 解释器支持 Antigravity（`agy`）和 Claude Code（`claude`）双后端，默认自动跟随启动它的 agent，并在页面右上角 ⚙ 里自由切换模型、思考力度和语言；`start --backend agy|claude --model ...` 用来设默认值。

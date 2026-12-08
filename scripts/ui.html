@@ -1240,7 +1240,10 @@ async function poll() {
     setLink('ok');
     if (st.serverId !== S.serverId) { location.reload(); return; }  // this review's server was restarted
     const lxChanged = st.latex && JSON.stringify(st.latex) !== JSON.stringify(S.latex);
-    if (st.diffVersion !== S.diffVersion) { if (!S.directEdit) await boot(); }
+    // This page drew itself while the server was still trying the AI command-line tools, and now the
+    // server knows. Drawing again clears the text boxes, so that waits while one holds unsent text.
+    const aiKnown = S.ai.probing && st.aiProbing === false && !unsentText();
+    if (st.diffVersion !== S.diffVersion || aiKnown) { if (!S.directEdit) await boot(); }
     else if (st.version !== S.version || st.jobs !== S.jobs || lxChanged) applyState(st, false);
     if (st.jobs > 0 || (st.latex && st.latex.status === 'compiling')) delay = 700;
   } catch (e) {
@@ -1249,6 +1252,7 @@ async function poll() {
   }
   setTimeout(poll, delay);
 }
+const unsentText = () => [...document.querySelectorAll('textarea')].some(el => el.value.trim());
 function setLink(state) {  // 'ok', 'lost' (can't reach the server) or 'gone' (this review's server has stopped)
   if (S.link !== state) { S.link = state; renderBanners(); }
 }

@@ -67,6 +67,7 @@ MAX_ANCHOR_LINES = 400
 MAX_ANNOTATE_ROWS = 400
 MAX_PARALLEL_JOBS = 3
 JOB_TIMEOUT = 600               # seconds before an explainer run is killed
+DETECT_WAIT = 8                 # seconds a page load waits for the explainer CLIs to be probed
 MAX_LOOKUP_CHARS = 600          # longest selection that select-to-explain takes
 LOOKUP_DIFF_BUDGET = 15000      # characters of diff in a lookup prompt: a quick lookup only needs the nearby code
 
@@ -934,17 +935,33 @@ class Explainer:
         self.running, self.cancelled = {}, set()
         self.active = 0
         self.preferred_backend = backend or detect_caller_backend()
-        self.claude_bin, self.claude_version, self.claude_caps, self.claude_error = None, "", {}, None
-        self.agy_bin, self.agy_caps, self.agy_error = None, {}, None
+        # Until a CLI has been probed it counts as unavailable, with this as the reason.
+        self.checking = app.tr("还在检查 agy / claude 命令行工具，查完页面会自己刷新",
+                               "still checking for the agy / claude command-line tools; this page refreshes itself when that is done")
+        self.claude_bin, self.claude_version, self.claude_caps, self.claude_error = None, "", {}, self.checking
+        self.agy_bin, self.agy_caps, self.agy_error = None, {}, self.checking
         self.agy_models = list(AGY_FALLBACK_MODELS)
         self.agy_labels = {}
-        self.error, self.error_code = None, None
+        self.error, self.error_code = self.checking, "detecting"
+        self.detected = threading.Event()  # set once both CLIs have been probed
         self._load_cached_agy_models()
-        self._detect_agy(explicit_agy)
-        self._detect_claude(explicit_claude)
+        # The probes run beside start-up, not in it. On a busy login node `claude --version` can hang for
+        # a minute, and the server has to be up, and `start` back with the link, long before that.
+        threading.Thread(target=self._detect, args=(explicit_agy, explicit_claude), daemon=True).start()
+
+    def _detect(self, explicit_agy, explicit_claude):
+        try:
+            self._detect_agy(explicit_agy)
+        except Exception as e:  # whatever happens, the page must not say "still checking" for good
+            self.agy_error = "agy probe failed: %s" % e
+        self._update_summary_error(probing=True)  # agy alone is enough to answer questions
+        try:
+            self._detect_claude(explicit_claude)
+        except Exception as e:
+            self.claude_error = "claude probe failed: %s" % e
         self._update_summary_error()
-        if self.agy_bin:
-            threading.Thread(target=self._refresh_agy_models, daemon=True).start()
+        self.detected.set()
+        self._refresh_agy_models()
 
     def _agy_cache_path(self):
         return os.path.join(cache_root(), "agy-models.json")
@@ -1013,9 +1030,11 @@ class Explainer:
         write_atomic(self.settings_file, json.dumps({"disableAllHooks": True}))
         self.claude_error = None
 
-    def _update_summary_error(self):
+    def _update_summary_error(self, probing=False):
         if self.ready():
             self.error, self.error_code = None, None
+        elif probing:
+            self.error, self.error_code = self.checking, "detecting"
         else:
             self.error_code = "no-ai"
             self.error = "; ".join(e for e in (self.agy_error, self.claude_error) if e) or "no working agy or claude CLI found"
@@ -1065,6 +1084,7 @@ class Explainer:
             ver_parts.append(self.claude_version or "Claude Code")
         return {
             "available": self.ready(),
+            "probing": not self.detected.is_set(),  # the page reloads its data once /api/state says this is over
             "bin": self.agy_bin if default_b == "agy" else self.claude_bin,
             "version": " · ".join(ver_parts) if ver_parts else "",
             "backend": default_b,
@@ -2430,7 +2450,9 @@ class App:
 
     # -- read endpoints
 
-    def ping(self):
+    def ping(self, waiting=False):
+        if waiting:  # an agent blocked in `wait` still expects this review: the server must not quit as idle
+            self.last_activity = now()
         with self.store.lock:
             st = self.store.data
             cur = st["rounds"].get(str(st["round"])) or {}
@@ -2461,6 +2483,7 @@ class App:
                     "editedFiles": sorted(round_edits.keys()), "latex": self.latex.describe(),
                     "settings": st["settings"], "threads": changed(st["threads"]),
                     "annotations": changed(st["annotations"]), "jobs": self.explainer.active, "full": full,
+                    "aiProbing": not self.explainer.detected.is_set(),
                     "deleted": [k for k, v in st["deleted"].items() if full or v > since]}
 
     def _safe_worktree_path(self, path):
@@ -3170,7 +3193,7 @@ def query_float(query, name):
 
 
 ROUTES = {
-    ("GET", "/api/ping"): lambda app, body, q: app.ping(),
+    ("GET", "/api/ping"): lambda app, body, q: app.ping(waiting=bool(q.get("waiting"))),
     ("GET", "/api/bootstrap"): lambda app, body, q: app.bootstrap(),
     ("GET", "/api/state"): lambda app, body, q: app.state_since(query_int(q, "since")),
     ("GET", "/api/file"): lambda app, body, q: app.file_content((q.get("path") or [""])[0], (q.get("side") or ["new"])[0]),
@@ -3287,6 +3310,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"error": "not found"}, 404)
             if (method, path) not in QUIET_ROUTES:
                 app.last_activity = now()
+            if path == "/api/bootstrap":  # the page draws its AI buttons from this answer
+                app.explainer.detected.wait(DETECT_WAIT)
             with app.store.lock:
                 payload = json.dumps(handler(app, body, query), ensure_ascii=False)
             self.send_body(200, payload)
@@ -3669,7 +3694,13 @@ def page_url(info):
     return "http://%s:%d%s?token=%s" % (host, info["port"], path, load_token())
 
 
-def print_banner(info, ping, refreshed=False, result=None):
+def wait_command(repo):
+    """The command that blocks until this review is submitted, ready to paste."""
+    args = ["python3", SCRIPT, "wait", "--repo", repo.root] + (["--patch", repo.patch] if repo.patch else [])
+    return " ".join(shlex.quote(a) for a in args)
+
+
+def print_banner(info, ping, repo, refreshed=False, result=None):
     stats = ping.get("stats") or {}
     if refreshed and result and result.get("newRound"):
         status = "已推送新一轮"
@@ -3680,7 +3711,8 @@ def print_banner(info, ping, refreshed=False, result=None):
         stats.get("deletions", 0)))
     if "remote" not in info:  # server.json written by an older version
         info.update(node_details() if is_remote() else {"remote": False})
-    if not info["remote"] and info["mode"] == "tcp":
+    local = not info["remote"] and info["mode"] == "tcp"
+    if local:
         print("   打开： " + page_url(info))
     else:
         node = info.get("node") or info["host"]
@@ -3704,6 +3736,11 @@ def print_banner(info, ping, refreshed=False, result=None):
         print("   以后 ssh 登录就自带转发、同一个链接一直能用：见 diff-review skill 的 references/remote-clusters.md「固定登录节点」。")
     if refreshed:
         print("   已经打开的页面会自动刷新。")
+    # The agent reads this right when it decides what to do next: the reviewer is waiting for the link,
+    # and the exact command spares a `--help` lookup.
+    print("   下一步：先把上面%s发给用户，别的事都放在这之后。然后在后台运行（用户提交后它会打印 review 并退出）："
+          % ("的链接" if local else "的转发命令、链接和「打不开的话」"))
+    print("     " + wait_command(repo))
 
 
 def resolve_paths(opts):
@@ -3747,7 +3784,7 @@ def cmd_start(opts):
         if opts.new_round:
             body["newRound"] = True
         result = api_call(info, "POST", "/api/refresh", body, timeout=180)
-        print_banner(info, api_call(info, "GET", "/api/ping"), refreshed=True, result=result)
+        print_banner(info, api_call(info, "GET", "/api/ping"), repo, refreshed=True, result=result)
         if result.get("unknownReplies"):
             print("⚠ replies 里这些 thread id 不存在或回复为空，已忽略：" + ", ".join(result["unknownReplies"]))
         return 0
@@ -3769,7 +3806,7 @@ def cmd_start(opts):
         tail = read_text(log_path)[-3000:] if os.path.exists(log_path) else ""
         print("diff-review server did not come up. Log %s:\n%s" % (log_path, tail), file=sys.stderr)
         return 1
-    print_banner(info, info["ping"])
+    print_banner(info, info["ping"], repo)
     if opts.open and info["mode"] == "tcp":
         webbrowser.open(page_url(info))
     return 0
@@ -3791,7 +3828,7 @@ def cmd_wait(opts):
     failures = 0
     while True:
         try:
-            ping = api_call(info, "GET", "/api/ping", timeout=10)
+            ping = api_call(info, "GET", "/api/ping?waiting=1", timeout=10)  # also tells the server not to quit as idle
             failures = 0
         except Exception:
             ping = None
@@ -3897,7 +3934,8 @@ def main(argv=None):
         p.add_argument("--model", help="explainer model, e.g. agy:gemini-4-neon or claude:sonnet (default: active backend's default)")
         p.add_argument("--claude", help="path to the claude CLI")
         p.add_argument("--agy", help="path to the agy (Antigravity) CLI")
-        p.add_argument("--idle-hours", type=float, default=6, help="exit after this long without activity (0 = never)")
+        p.add_argument("--idle-hours", type=float, default=6,
+                       help="exit after this long with nobody using the page and no agent in `wait` (0 = never)")
         p.add_argument("--verbose", action="store_true")
 
     p = sub.add_parser("start", help="start the review server, or push a new round to the running one")

@@ -82,7 +82,7 @@ ssh -fN -J <用户>@<登录地址> -L <端口>:<socket目录>/current.sock <用�
 ## 登录节点礼仪
 
 - 服务空闲时基本不占 CPU。解释器只在用户提问时短暂跑一个 `claude -p`，最多 3 个并行。
-- 默认 6 小时没人用就自动退出（`--idle-hours` 可调）。review 结束后最好 `stop`。
+- agent 的 `wait` 还在等的时候服务一直开着；没有 `wait` 在等、页面上也 6 小时没人操作才自动退出（`--idle-hours` 可调）。review 结束后最好 `stop`。
 - 登录节点偶尔会重启，后台进程会被一起杀掉；重新 `start` 就行，讨论记录保存在 `~/.cache/diff-review/` 里，不会丢。
 
 ## 排错清单
